@@ -1,14 +1,36 @@
 //! Implementación Unix de [`Process`]: grupos de procesos y señales con `nix`.
+//!
+//! # Por qué el líder no se recolecta hasta el final
+//!
+//! Señalar a un grupo por su PGID solo es seguro mientras ese PID no pueda
+//! reutilizarse. Un líder que terminó pero no se recolectó sigue siendo un
+//! zombi: conserva su PID (y por tanto el PGID), así que ningún otro proceso
+//! puede heredarlo. Por eso la salida del líder se *detecta* sin recolectarlo
+//! (`waitid(WNOWAIT)`, o `waitpid(WNOWAIT)` fuera de Linux) y solo se recolecta
+//! con `try_wait` cuando el grupo ya está limpio y `gone` quedó marcado.
+//!
+//! El `tokio::process::Child` se conserva (sin `wait()` ni `Drop` hasta el
+//! final), de modo que nadie lo recolecta antes de tiempo.
+//!
+//! # Orden de la salida
+//!
+//! líder zombi → escalada sobre el grupo (TERM+CONT, gracia, KILL, hasta que
+//! solo quede el zombi líder) → marcar `gone` y recolectar al líder bajo el
+//! mismo mutex → drenar stderr → publicar `Exit`.
+//!
+//! Todo envío de señal pasa por [`Inner::signal`] con el mutex de `gone`
+//! tomado (nunca a través de un `.await`), así que ningún `killpg` ocurre
+//! después de recolectar.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use tokio::io::AsyncReadExt;
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
@@ -23,16 +45,70 @@ const STDERR_DRAIN: Duration = Duration::from_secs(1);
 /// zombis no los recoge nadie, no esperamos eternamente).
 const REAP_CAP: Duration = Duration::from_secs(5);
 
-/// Intervalo de sondeo de la existencia del grupo.
+/// Intervalo de sondeo del estado del grupo.
 const POLL: Duration = Duration::from_millis(5);
 
-/// Estado compartido entre el [`Process`], su tarea de recolección y `Drop`.
+/// Red de seguridad para el sondeo de la salida del líder cuando no llega
+/// SIGCHLD (o no se pudo registrar el manejador).
+const LEADER_POLL: Duration = Duration::from_millis(50);
+
+/// Estado compartido entre el [`Process`], su tarea de recolección, la tarea de
+/// escalada y `Drop`.
 struct Inner {
     pgid: Pid,
     grace: Duration,
-    /// El líder salió, el grupo se limpió y las señales ya no son seguras
-    /// (el PGID podría reutilizarse).
-    gone: AtomicBool,
+    /// `true` cuando el líder se está recolectando (o ya se recolectó) y las
+    /// señales ya no son seguras (el PGID podría reutilizarse). Se marca y se
+    /// recolecta con este mutex tomado; todo `killpg` lo comprueba con él
+    /// tomado. Nunca se mantiene a través de un `.await`.
+    gone: Mutex<bool>,
+    /// Receptor de la única escalada de terminación (TERM, gracia, KILL). Pasa
+    /// a `true` cuando termina. Se crea una sola vez, en la primera llamada.
+    escalation: Mutex<Option<watch::Receiver<bool>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Inner {
+    fn is_gone(&self) -> bool {
+        *lock(&self.gone)
+    }
+
+    /// Envía `sig` al grupo si el líder aún no se recolectó.
+    fn signal(&self, sig: Signal) -> Result<(), ProcError> {
+        let gone = lock(&self.gone);
+        if *gone {
+            return Err(ProcError::NotRunning);
+        }
+        signal_group(self.pgid, sig)
+    }
+
+    /// `SIGKILL` síncrono si aún no se recolectó al líder (`Drop` y rutas de
+    /// emergencia).
+    fn kill_if_alive(&self) {
+        let _ = self.signal(Signal::SIGKILL);
+    }
+
+    /// Inicia la escalada de terminación si no se inició ya y devuelve un
+    /// receptor que pasa a `true` cuando termina. La escalada vive en su propia
+    /// tarea: cancelar a quien la espera no la interrumpe. Debe llamarse dentro
+    /// de un runtime de tokio.
+    fn escalation(self: &Arc<Self>) -> watch::Receiver<bool> {
+        let mut slot = lock(&self.escalation);
+        if let Some(rx) = slot.as_ref() {
+            return rx.clone();
+        }
+        let (tx, rx) = watch::channel(false);
+        *slot = Some(rx.clone());
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            escalate(&inner).await;
+            tx.send_replace(true);
+        });
+        rx
+    }
 }
 
 /// Proceso lanzado como líder de su propio grupo. Ver la documentación del
@@ -50,7 +126,7 @@ impl std::fmt::Debug for Process {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Process")
             .field("pid", &self.pid)
-            .field("gone", &self.inner.gone.load(Ordering::SeqCst))
+            .field("gone", &self.inner.is_gone())
             .finish()
     }
 }
@@ -107,7 +183,8 @@ impl Process {
         let inner = Arc::new(Inner {
             pgid: Pid::from_raw(pid as i32),
             grace: spec.kill_grace,
-            gone: AtomicBool::new(false),
+            gone: Mutex::new(false),
+            escalation: Mutex::new(None),
         });
         let tail = Arc::new(Mutex::new(TailBuffer::new(spec.stderr_tail_bytes)));
         let (tx, exit_rx) = watch::channel(None);
@@ -161,36 +238,37 @@ impl Process {
     }
 
     fn signal(&self, sig: Signal) -> Result<(), ProcError> {
-        if self.inner.gone.load(Ordering::SeqCst) {
-            return Err(ProcError::NotRunning);
-        }
-        signal_group(self.inner.pgid, sig)
+        self.inner.signal(sig)
     }
 
     /// Termina el grupo entero: `SIGTERM` + `SIGCONT`, espera `kill_grace` y
     /// después `SIGKILL`. Vuelve cuando el líder terminó y el grupo no tiene
     /// miembros vivos (con un tope de tiempo). Idempotente y apta para
     /// llamadas concurrentes.
+    ///
+    /// La escalada corre en una tarea propia, iniciada una sola vez y
+    /// compartida con la recolección: cancelar este futuro (`select!`,
+    /// `timeout`) no deja el grupo a medio terminar.
     pub async fn kill(&self) {
         let inner = &self.inner;
-        if inner.gone.load(Ordering::SeqCst) {
-            return;
+        // Con el líder ya recolectado no hay nada que señalar; solo se espera
+        // a que se publique la salida.
+        if !inner.is_gone() {
+            let mut escalation = inner.escalation();
+            if escalation.wait_for(|done| *done).await.is_err() {
+                // La tarea de escalada desapareció sin terminar (cierre del
+                // runtime o pánico): el líder sigue sin recolectar, así que
+                // señalar es seguro.
+                inner.kill_if_alive();
+            }
         }
-        // Un grupo detenido no atiende SIGTERM hasta continuar.
-        let _ = signal_group(inner.pgid, Signal::SIGTERM);
-        let _ = signal_group(inner.pgid, Signal::SIGCONT);
 
         let mut rx = self.exit_rx.clone();
-        if timeout(inner.grace, rx.wait_for(|v| v.is_some()))
-            .await
-            .is_ok()
-        {
-            return;
+        match timeout(REAP_CAP + STDERR_DRAIN, rx.wait_for(|v| v.is_some())).await {
+            Ok(Ok(_)) | Err(_) => {}
+            // El emisor desapareció sin publicar `Exit`: no terminó.
+            Ok(Err(_)) => inner.kill_if_alive(),
         }
-        if !inner.gone.load(Ordering::SeqCst) {
-            let _ = signal_group(inner.pgid, Signal::SIGKILL);
-        }
-        let _ = timeout(REAP_CAP, rx.wait_for(|v| v.is_some())).await;
     }
 
     /// Espera a que el líder termine y a que el grupo se limpie: lo que quede
@@ -213,9 +291,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if !self.inner.gone.load(Ordering::SeqCst) {
-            let _ = killpg(self.inner.pgid, Signal::SIGKILL);
-        }
+        self.inner.kill_if_alive();
     }
 }
 
@@ -235,7 +311,9 @@ fn no_signalable_members(e: Errno) -> bool {
     cfg!(target_os = "macos") && e == Errno::EPERM
 }
 
-/// ¿El grupo ya no tiene miembros? La señal 0 solo comprueba existencia.
+/// ¿El grupo ya no tiene miembros? La señal 0 solo comprueba existencia. En
+/// Linux un zombi sigue contando como miembro.
+#[cfg(any(not(target_os = "linux"), test))]
 fn group_empty(pgid: Pid) -> bool {
     match killpg(pgid, None) {
         Ok(()) => false,
@@ -243,11 +321,54 @@ fn group_empty(pgid: Pid) -> bool {
     }
 }
 
-/// Sondea hasta que el grupo quede vacío o venza `limit`.
-async fn wait_group_empty(pgid: Pid, limit: Duration) -> bool {
+/// ¿Solo queda (como mucho) el zombi del líder? Cualquier otro miembro, vivo o
+/// zombi pendiente de recolectar, o un líder vivo, cuenta como no asentado.
+/// Si no se puede saber (sin `/proc`) responde `false`: la escalada seguirá por
+/// tiempo (gracia, KILL y tope) en vez de por observación.
+#[cfg(target_os = "linux")]
+fn group_settled(pgid: Pid) -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let leader = pgid.as_raw();
+    for entry in dir.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        // El proceso pudo desaparecer entre el listado y la lectura.
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // Tras el último ')' (el nombre puede contener paréntesis):
+        // estado, ppid, pgrp.
+        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next();
+        let group = fields.nth(1).and_then(|g| g.parse::<i32>().ok());
+        if group == Some(leader) && !(pid == leader && state == Some("Z")) {
+            return false;
+        }
+    }
+    true
+}
+
+/// En otros Unix, un grupo de solo zombis responde EPERM (macOS) o ESRCH.
+#[cfg(not(target_os = "linux"))]
+fn group_settled(pgid: Pid) -> bool {
+    group_empty(pgid)
+}
+
+/// Sondea hasta que el grupo quede asentado o venza `limit`.
+async fn wait_group_settled(pgid: Pid, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
     loop {
-        if group_empty(pgid) {
+        if group_settled(pgid) {
             return true;
         }
         if Instant::now() >= deadline {
@@ -270,39 +391,113 @@ async fn drain_stderr(mut stderr: ChildStderr, tail: Arc<Mutex<TailBuffer>>) {
     loop {
         match stderr.read(&mut buf).await {
             Ok(0) | Err(_) => break,
-            Ok(n) => tail
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(&buf[..n]),
+            Ok(n) => lock(&tail).push(&buf[..n]),
         }
     }
 }
 
-/// Recolecta al líder, limpia lo que quede de su grupo y publica la salida.
+/// ¿Salió el líder? Mira su estado sin recolectarlo: mientras sea un zombi su
+/// PID (y su PGID) no se reutilizan.
+fn leader_exited(pid: Pid) -> Result<bool, Errno> {
+    use nix::sys::wait::WaitStatus;
+    #[cfg(target_os = "linux")]
+    let status = {
+        use nix::sys::wait::{Id, WaitPidFlag, waitid};
+        waitid(
+            Id::Pid(pid),
+            WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+        )
+    };
+    // Linux rechaza WNOWAIT en waitpid; el resto de Unix no ofrece waitid en nix.
+    #[cfg(not(target_os = "linux"))]
+    let status = {
+        use nix::sys::wait::{WaitPidFlag, waitpid};
+        waitpid(pid, Some(WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT))
+    };
+    Ok(!matches!(status?, WaitStatus::StillAlive))
+}
+
+/// Espera a que el líder salga SIN recolectarlo. Devuelve `false` si no se pudo
+/// observar (error inesperado): quien llama recurre a `Child::wait`.
+async fn wait_leader_exit(pid: Pid) -> bool {
+    // Registrar el manejador antes de la primera comprobación evita perder una
+    // SIGCHLD entre ambas.
+    let mut sigchld = signal(SignalKind::child()).ok();
+    loop {
+        match leader_exited(pid) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(Errno::EINTR) => continue,
+            Err(_) => return false,
+        }
+        match sigchld.as_mut() {
+            Some(s) => {
+                let _ = timeout(LEADER_POLL * 20, s.recv()).await;
+            }
+            None => sleep(LEADER_POLL).await,
+        }
+    }
+}
+
+/// La escalada de terminación, única por proceso: `SIGTERM` + `SIGCONT`, gracia,
+/// `SIGKILL` y espera (acotada) a que solo quede el zombi del líder. Se usa
+/// tanto cuando el líder salió solo como en `kill()`. Es seguro señalar aquí
+/// porque el líder no se recolecta hasta que termina.
+async fn escalate(inner: &Inner) {
+    if group_settled(inner.pgid) {
+        return;
+    }
+    // Un grupo detenido no atiende SIGTERM hasta continuar.
+    let _ = inner.signal(Signal::SIGTERM);
+    let _ = inner.signal(Signal::SIGCONT);
+    if wait_group_settled(inner.pgid, inner.grace).await {
+        return;
+    }
+    let _ = inner.signal(Signal::SIGKILL);
+    wait_group_settled(inner.pgid, REAP_CAP).await;
+}
+
+/// Detecta la salida del líder, limpia su grupo, lo recolecta y publica la
+/// salida.
 async fn reap(
-    mut child: tokio::process::Child,
+    mut child: Child,
     stderr_task: Option<JoinHandle<()>>,
     inner: Arc<Inner>,
     tx: watch::Sender<Option<Exit>>,
 ) {
-    let exit = match child.wait().await {
-        Ok(status) => exit_from(status),
-        Err(_) => Exit {
-            code: None,
-            signal: None,
-        },
+    let no_exit = Exit {
+        code: None,
+        signal: None,
     };
 
-    // Mientras el grupo tenga miembros su PGID no puede reutilizarse, así que
-    // estas señales son seguras.
-    if !group_empty(inner.pgid) {
-        let _ = signal_group(inner.pgid, Signal::SIGTERM);
-        let _ = signal_group(inner.pgid, Signal::SIGCONT);
-        if !wait_group_empty(inner.pgid, inner.grace).await {
-            let _ = signal_group(inner.pgid, Signal::SIGKILL);
-            wait_group_empty(inner.pgid, REAP_CAP).await;
+    let exit = if wait_leader_exit(inner.pgid).await {
+        // El líder es un zombi: su PGID sigue reservado. Se une a la escalada
+        // (iniciada ya por `kill()` o por esta llamada).
+        if inner.escalation().wait_for(|done| *done).await.is_err() {
+            inner.kill_if_alive();
         }
-    }
+        // Marcar `gone` y recolectar con el mismo mutex: ningún `killpg`
+        // puede ocurrir después de recolectar.
+        let status = {
+            let mut gone = lock(&inner.gone);
+            *gone = true;
+            child.try_wait()
+        };
+        match status {
+            Ok(Some(status)) => exit_from(status),
+            // No debería ocurrir (el líder era un zombi); `gone` ya está
+            // marcado, así que esperar es inofensivo.
+            Ok(None) => child.wait().await.map(exit_from).unwrap_or(no_exit),
+            Err(_) => no_exit,
+        }
+    } else {
+        // No se pudo observar al líder sin recolectarlo: ruta degradada. Se
+        // pierde la garantía contra la reutilización del PGID, así que no se
+        // señala al grupo tras recolectar.
+        let exit = child.wait().await.map(exit_from).unwrap_or(no_exit);
+        *lock(&inner.gone) = true;
+        exit
+    };
 
     if let Some(mut task) = stderr_task
         && timeout(STDERR_DRAIN, &mut task).await.is_err()
@@ -310,7 +505,6 @@ async fn reap(
         task.abort();
     }
 
-    inner.gone.store(true, Ordering::SeqCst);
     tx.send_replace(Some(exit));
 }
 
@@ -535,6 +729,100 @@ mod tests {
         drop(p);
         // SIGKILL es síncrono; los zombis los recoge el reaper o init.
         poll_until("grupo vacío tras Drop", || group_empty(pgid)).await;
+    }
+
+    /// Si quien espera `kill()` lo cancela a mitad, la escalada sigue en su
+    /// propia tarea: el grupo (pausado, que ignora SIGTERM) termina por SIGKILL.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_kill_still_terminates_a_paused_group() {
+        let mut spec = sh("trap '' TERM; echo ready; while :; do sleep 1; done");
+        spec.kill_grace = Duration::from_millis(400);
+        let mut p = Process::spawn(spec).unwrap();
+        let mut out = BufReader::new(p.take_stdout().unwrap());
+        assert_eq!(read_line(&mut out).await, "ready");
+        p.pause().unwrap();
+        poll_until("estado T", || proc_state(p.pid()) == Some('T')).await;
+
+        // Se cancela mucho antes de que venza la gracia.
+        assert!(
+            timeout(Duration::from_millis(50), p.kill()).await.is_err(),
+            "kill() no debería haber terminado dentro de la gracia"
+        );
+        // Nadie vuelve a llamar a kill(): la escalada continúa sola.
+        let exit = timeout(CAP, p.wait()).await.expect("el grupo no terminó");
+        assert_eq!(exit.signal, Some(Signal::SIGKILL as i32));
+        assert_eq!(killpg(p.inner.pgid, None), Err(Errno::ESRCH));
+    }
+
+    /// Un líder que sale solo, sin descendientes, no provoca ninguna señal:
+    /// `gone` queda marcado antes de que se publique `Exit`, y desde entonces
+    /// todo envío se rechaza.
+    #[tokio::test]
+    async fn leader_exit_marks_gone_before_exit_and_blocks_signals() {
+        let p = Process::spawn(sh("exit 0")).unwrap();
+        let mut rx = p.exit_rx.clone();
+        let exit = rx.wait_for(|v| v.is_some()).await.unwrap().unwrap();
+        assert!(exit.success());
+        assert!(p.inner.is_gone(), "Exit publicado antes de marcar gone");
+        for sig in [Signal::SIGTERM, Signal::SIGKILL, Signal::SIGCONT] {
+            assert!(matches!(p.inner.signal(sig), Err(ProcError::NotRunning)));
+        }
+        p.kill().await;
+    }
+
+    /// stderr retenido por un proceso fuera del grupo (`setsid`) retrasa
+    /// `Exit`, pero `gone` se marca en cuanto el líder se recolecta: durante
+    /// ese retraso ya no se señala al grupo.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stderr_held_outside_the_group_does_not_delay_gone() {
+        if std::process::Command::new("setsid")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return; // sin util-linux no hay forma de escapar del grupo
+        }
+        let mut spec = sh("setsid sleep 300 & echo $!; exit 0");
+        spec.kill_grace = Duration::from_millis(50);
+        let mut p = Process::spawn(spec).unwrap();
+        let mut out = BufReader::new(p.take_stdout().unwrap());
+        let outsider = Pid::from_raw(read_line(&mut out).await.parse().unwrap());
+
+        poll_until("gone marcado", || p.inner.is_gone()).await;
+        assert!(
+            p.exit_rx.borrow().is_none(),
+            "Exit debería esperar al drenado de stderr"
+        );
+        assert!(matches!(p.pause(), Err(ProcError::NotRunning)));
+        assert!(matches!(
+            p.inner.signal(Signal::SIGKILL),
+            Err(ProcError::NotRunning)
+        ));
+
+        // kill() con gracia corta vuelve y tampoco señala tras recolectar.
+        let t = StdInstant::now();
+        p.kill().await;
+        assert!(t.elapsed() < Duration::from_secs(4));
+        assert!(p.exit_rx.borrow().is_some());
+        // El proceso ajeno al grupo sigue vivo: el grupo no lo alcanzó.
+        assert_eq!(nix::sys::signal::kill(outsider, None), Ok(()));
+        let _ = nix::sys::signal::kill(outsider, Signal::SIGKILL);
+    }
+
+    /// Varias llamadas concurrentes a `kill()` (una cancelada) comparten una
+    /// sola escalada.
+    #[tokio::test]
+    async fn concurrent_kills_share_one_escalation() {
+        let (p, _out) = spawn_tree(Duration::from_secs(2)).await;
+        tokio::select! {
+            _ = p.kill() => unreachable!("el grupo no puede terminar en 0 ms"),
+            _ = std::future::ready(()) => {}
+        }
+        tokio::join!(p.kill(), p.kill());
+        assert!(group_is_empty(&p));
+        assert!(p.exit_rx.borrow().is_some());
     }
 
     #[tokio::test]
