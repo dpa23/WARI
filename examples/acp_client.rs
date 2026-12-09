@@ -114,6 +114,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .await?;
-    drop(child);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await;
     Ok(())
 }
