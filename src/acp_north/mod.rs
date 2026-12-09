@@ -60,6 +60,8 @@ struct Sess {
     cancelled: bool,
     /// Despierta lo que el turno espera de Zed (un gate) al cancelar.
     cancel: Arc<tokio::sync::Notify>,
+    /// Aviso pendiente para el primer mensaje (la sesión es de otra carpeta).
+    warn: Option<String>,
 }
 
 #[derive(Default)]
@@ -171,7 +173,16 @@ impl North {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |_req: NewSessionRequest, responder, _cx| {
+                async move |req: NewSessionRequest, responder, _cx| {
+                    // Un proceso supervisa una carpeta: la de su lanzamiento,
+                    // que Zed hace en la raíz del proyecto.
+                    let warn = (!inside(&req.cwd, &n_new.root)).then(|| {
+                        format!(
+                            "⚠ Esta sesión es de `{}`, pero WARI supervisa `{}` (la carpeta en la que se lanzó): los agentes trabajan allí.\n\n",
+                            req.cwd.display(),
+                            n_new.root.display()
+                        )
+                    });
                     let mut st = n_new.state.lock().expect("estado");
                     st.next_session += 1;
                     let no = st.next_session;
@@ -180,6 +191,7 @@ impl North {
                         id.clone(),
                         Sess {
                             no,
+                            warn,
                             ..Sess::default()
                         },
                     );
@@ -216,8 +228,18 @@ impl North {
                     // Se marca aquí, en el bucle de despacho: un `session/cancel`
                     // posterior ya encuentra el turno.
                     let turn = cmd.is_turn().then(|| n.begin(&key));
+                    let warn = n
+                        .state
+                        .lock()
+                        .expect("estado")
+                        .sessions
+                        .get_mut(&key)
+                        .and_then(|s| s.warn.take());
                     let cx2 = cx.clone();
                     cx.spawn(async move {
+                        if let Some(w) = warn {
+                            send_text(&cx2, &req.session_id, w);
+                        }
                         let stop = match turn {
                             Some(Err(msg)) => {
                                 send_text(&cx2, &req.session_id, msg.to_string());
@@ -854,6 +876,13 @@ async fn forward_permission(
         Ok(r) => r,
         Err(_) => cancelled(),
     }
+}
+
+/// ¿Está `path` dentro de `root` (o es `root`)? Compara rutas canónicas si
+/// existen.
+fn inside(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let canon = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canon(path).starts_with(canon(root))
 }
 
 /// `wari acp` por stdio en el directorio actual.

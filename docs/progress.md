@@ -1,7 +1,53 @@
 # Progreso
 
-## Fase actual
-**Las 14 fases del PLAN están implementadas.** Pendiente: revisión del autor, push y CI (aún no ejecutado), pruebas con servidores LSP/DAP reales (no instalados en la máquina de desarrollo).
+## Fase actual: orquestador ACP en Rust (rama `rust-acp`)
+**R0–R7 del plan (`docs/PLAN-RUST.md`) terminadas**, con `scripts/check.sh` en verde y sin huérfanos. Pruebas: 87 de librería, 4 del guardián, 20 del supervisor, 9 de la cara sur con un agente de eco y 18 de extremo a extremo con `wari acp`.
+
+Pendiente del autor: probarlo en Zed (ya registrado), el push y con él la primera ejecución de la CI.
+
+### R0 — Arranque
+- Crate `wari` (lib + bin, edición 2024, Rust ≥ 1.88), `scripts/check.sh` (fmt, clippy `-D warnings`, tests), CI en GitHub Actions (Linux, macOS; Windows solo compila).
+
+### R1 — Procesos (`src/proc`)
+- Grupo propio por hijo, pausa y reanudación reales, cierre escalonado, cola de stderr.
+- El líder se recolecta al final (`waitid` con `WNOWAIT`).
+- Guardián `wari __guard`: sin huérfanos aunque WARI muera de golpe.
+
+### R2 — Espacio de trabajo (`src/workspace`)
+- `OwnerTable`, checkpoints SHA-256 por ejecución, agente y turno, con reversión byte a byte, sellado al final del turno y detección de cambios de terceros.
+- Instantáneas git por turno con un índice temporal propio.
+- Watcher `notify` (con pruebas, sin conectar).
+
+### R3 — Supervisor (`src/orch`)
+- Actor con cupo (`max_active`), cola FIFO, presupuestos de turnos, tokens y tiempo, y detección de bucles.
+- Puerta de escritura (`Gate`): reclamo más checkpoint antes de escribir.
+- Contenido previo correcto con escrituras propias, de otros agentes y del autor.
+
+### R4–R5 — Caras ACP
+- `acp_north`: `wari acp` para Zed, con un agente de eco para pruebas de caja negra.
+- `acp_south`: cliente ACP por hijo sobre `proc`, y broker de `fs` (lectura dentro del proyecto, escritura con puerta) y de permisos.
+
+### R6 — Integración
+- `@agente`, `/wari status|agents|pause|resume|stop|diff|revert`.
+- Diálogo en Zed para agentes pausados.
+- Probado de punta a punta con **opencode 2.0.18** y **agy 1.5.27** reales, en un repositorio git: editar, `diff` y `revert` restauran el archivo. Tráfico saneado en `testdata/acp/`.
+
+### R7 — Pipelines
+- `/wari pipeline` con pasos `manual`/`semi`/`auto`, `require` y gates en Zed (seguir, revertir, parar), cancelables.
+- **Worktrees por agente: no implementados.** El plan los listaba en R7 pero no en su aceptación. El aislamiento entre agentes concurrentes lo dan la propiedad de archivos y los checkpoints.
+
+### Revisiones
+- Cuatro rondas de agy (Gemini 4 Neon, modo plan, en herdr), cada hallazgo verificado antes de aplicarlo. Detalle en `docs/decisions.md`.
+
+### Límites conocidos (ver `docs/decisions.md`)
+- Un descendiente con `setsid` escapa del grupo.
+- Lo que un agente cambia por shell sin informarlo no entra en los checkpoints.
+- Los archivos ignorados por git usan el disco como contenido previo.
+- macOS sigue una ruta degradada para recolectar al líder; Windows solo compila.
+- No se ofrece `terminal` a los hijos: ejecutan comandos por su cuenta.
+
+## Historial: TUI en Go (tag `v0-go-tui`)
+Las 14 fases del PLAN en Go están implementadas en el tag. Pendientes de entonces: pruebas con servidores LSP/DAP reales.
 
 ## Hecho
 ### Fase 0 — Arranque

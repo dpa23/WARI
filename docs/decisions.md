@@ -214,3 +214,80 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
 - **Logos oficiales con su color y la fuente dentro del binario** (misma fecha): el árbol dibuja el logo de cada lenguaje y herramienta (óvalo de PHP, taza de Java, Kotlin, C#, Go, Python, Rust, Docker, Git, Gradle, Maven, Spring, npm, Node, HTML, CSS, JS, TS, SQL…) con su color de marca, solo con Nerd Font y no en la fila seleccionada. Los codepoints salen de devicons y Material Design de la fuente incluida y se comprobaron dibujándolos con ella. `pom.xml`, `application*.yml|properties`, `.env*`, `build.gradle*` y `package.json` tienen icono propio.
 - **El repo maneja la fuente**: `assets` embebe JetBrainsMono Nerd Font Regular (+OFL) y `internal/fontinstall` la deja en `~/.local/share/fonts` (Linux) o `~/Library/Fonts` (macOS) la primera vez que arranca el TUI con iconos Nerd y no hay ninguna Nerd Font (archivo, `/usr/share/fonts` o `fc-list` con el glifo U+E73D), y refresca fontconfig. Las terminales dibujan los glifos que su fuente principal no tiene con otra fuente instalada, así que no hay que tocar la configuración de la terminal (si ve cuadros, reiniciarla). Sin red. Se desactiva con `WARI_NO_FONT_INSTALL=1`. En Windows no se instala sola (usa `scripts/install-font.sh` equivalente a mano).
 - **Pendiente**: logos de las CLIs de agentes (claude, agy, codex, opencode) en los títulos de los tiles: hoy usan glifos genéricos de `internal/tui/icons`.
+
+## 2026-12-09 · Giro: orquestador ACP en Rust (rama `rust-acp`)
+- **Decisión:** WARI pasa a ser `wari acp`, un agente ACP que Zed lanza y que supervisa agentes ACP hijos (`opencode acp`, `agy acp`, `claude-agent-acp`, `codex-acp`). El TUI en Go queda congelado en el tag `v0-go-tui` (nada se borró del historial). Plan: `docs/PLAN-RUST.md`.
+- **Motivo:** Zed ya es el editor. El valor de WARI está en la supervisión: procesos, cupos, presupuestos, propiedad de archivos, checkpoints y gates. ACP deja interceptar escrituras y permisos de forma síncrona.
+- **Descartado:** seguir con el editor propio; una extensión de Zed (no puede supervisar procesos ni interceptar a otros agentes).
+
+## 2026-12-09 · SDK y forma del protocolo
+- `agent-client-protocol` 5.7 (esquema 1.23) con las features `stdio` y `unstable_end_turn_token_usage`, constructores `Agent.v1()`/`Client.v1()`. Las versiones 3.x que citaba el borrador eran antiguas.
+- **Hacia Zed:** capacidades por omisión (prompts de texto), `agentInfo` `wari`.
+- **Hacia los hijos:** se anuncian `fs.readTextFile` y `fs.writeTextFile`, pero no `terminal`. Los hijos ejecutan comandos por su cuenta (opencode y agy lo hacen) y las lecturas quedan dentro del proyecto (ruta canónica bajo la raíz).
+- **Verificado con agentes reales** (`testdata/acp/`, saneado):
+  - **opencode 2.0.18** escribe el archivo y después llama a `fs/write_text_file` con el mismo contenido. Sus `tool_call` de edición llegan sin `locations`; la ruta aparece en el diff final.
+  - **agy 1.5.27** nunca llama a `fs/*`: lee y escribe por su cuenta, e informa la ruta en las `locations` de su `tool_call` (`kind: edit`).
+  - Ninguno de los dos pidió permiso por ACP para editar con la configuración del autor.
+  - De ahí las instantáneas git (abajo): sin ellas, la copia "previa" de opencode era ya la editada, y la de agy no existía.
+
+## 2026-12-09 · Procesos (`proc`)
+- **Grupo propio por hijo.** Cada hijo es líder de su propio grupo. `pause`/`resume` envían SIGSTOP/SIGCONT al grupo. El cierre es SIGTERM+SIGCONT, 2 s de gracia y SIGKILL.
+- **PGID reservado.** El líder se observa con `waitid(WNOWAIT)` y se recolecta al final: mientras es un zombi, su PGID no se reutiliza, así que ninguna señal alcanza a un grupo ajeno. Hay una sola escalada por proceso, compartida por `kill()` y por la salida del líder.
+- **Guardián `wari __guard`.** Es el hijo directo y el líder del grupo. Tiene `PDEATHSIG=SIGCONT`, que lo despierta aunque el grupo esté pausado, y sondea `getppid()` cada 100 ms. Si WARI muere de golpe, termina el grupo entero.
+- **Límites conocidos:**
+  - Un descendiente que llama a `setsid` escapa del grupo.
+  - Fuera de Linux, nix no ofrece `waitid` (macOS): el líder se recolecta antes de limpiar el grupo. Queda una ventana mínima de reutilización del PGID, que exige que los PID den la vuelta en microsegundos. No se escribe código `unsafe` para macOS sin poder probarlo.
+  - En Windows `proc` es un stub que solo compila (la CI lo comprueba). `nix` es dependencia solo de Unix.
+
+## 2026-12-09 · Supervisor (`orch`)
+- **Actor.** Una sola tarea es dueña del estado; se le habla por `mpsc` + `oneshot` y emite `broadcast` (capacidad 4096). No conoce ACP ni procesos: usa `Driver` y `Launcher`.
+- **`Driver::prompt` envía al llamarlo**, no al primer `poll`. Así una cancelación posterior, incluida la que llega mientras se toma la instantánea, llega siempre detrás del turno al que apunta.
+- **Lanzamiento.** El arranque más el handshake tienen un tope de 90 s. Cancelar durante el lanzamiento lo aborta (el proceso muere con el futuro) y suelta el cupo en el acto. Un número de lanzamiento descarta los resultados viejos.
+- **Presupuestos y bucles.** Hay presupuestos de turnos, tokens y tiempo activo. Los bucles se detectan como la misma herramienta con los mismos argumentos N veces, o N turnos sin cambiar archivos. Ambos casos avisan y pausan al agente.
+- **Tokens por turno.** Se suma el crecimiento de `usage_update.used` (el tamaño del contexto) durante el turno. Al terminar se añade lo que falte hasta `PromptResponse.usage.totalTokens`, tomado como total del turno.
+  - El esquema es ambiguo: el campo dice "de este turno" y los totales, "de la sesión".
+  - Con esta regla nunca se cuenta de menos: si el agente diera el acumulado de la sesión, el presupuesto se agotaría antes, no después.
+  - opencode da en `totalTokens` la suma de entrada, salida, caché leída y pensamiento.
+
+## 2026-12-09 · Checkpoints e instantáneas git
+- **Antes de tocar un archivo.** Cuando un agente toca un archivo, por `fs/write_text_file` o informado en una herramienta, se reclama en `OwnerTable` y se guarda su contenido previo en `.wari/checkpoints/<ejecución>/<agente>/<turno>/`, con un manifiesto SHA-256.
+  - Un choque con otro dueño pausa y avisa.
+  - Al terminar el turno se sella lo que quedó en cada archivo, para que `revert` detecte los cambios de terceros (`--force` los ignora).
+- **Instantánea por turno.** Al empezar cada turno se toma una instantánea git del árbol de trabajo (`git add -A` + `write-tree`).
+  - Usa un índice temporal propio (`.wari/git-index-<pid>-<n>`), sembrado con una copia del del usuario y borrado junto con su cerrojo: el índice, las ramas y el stash del usuario no cambian, y dos WARI sobre el mismo repositorio no se pisan.
+  - Si la semilla falla (por ejemplo, conflictos sin resolver fuera del proyecto), se repite desde un índice vacío.
+  - git corre en su propio grupo de procesos: al vencer el tope se matan también sus filtros. Los topes son 60 s para tomar y 10 s para leer, porque la lectura corre dentro del actor.
+  - Se usa la CLI de git, sin `git2` ni `gix`, por la regla de dependencias mínimas. `.wari/.gitignore` oculta los checkpoints y los índices.
+  - Fuera de git, o con `"snapshots": false`, se usa el disco.
+- **Contenido previo.**
+  - Por `fs/write_text_file` es el disco, salvo que el disco ya tenga el contenido pedido (el agente escribió por su cuenta).
+  - En ese caso, y para lo que se informa en herramientas, es lo que otro agente dejó al terminar su turno durante este o, si no, la instantánea del inicio del turno.
+  - Revertir a un agente no borra lo que otro escribió mientras tanto. Un revert también actualiza el contenido previo de los demás.
+- **Límites conocidos:**
+  - Lo que un agente cambia por shell sin informarlo no entra en el checkpoint ni se revierte.
+  - Los archivos ignorados por git usan el disco.
+  - Si el autor cambia un archivo en pleno turno y el agente lo reescribe por su cuenta, revertir vuelve al estado del inicio del turno.
+  - El watcher (`notify`) de R2 existe y tiene pruebas, pero no está conectado: las instantáneas cubren lo informado.
+
+## 2026-12-09 · Cara norte (`acp_north`)
+- **Comandos.** `/wari status|agents|pause|resume|stop|diff|revert|pipeline` y `@agente texto`; sin `@`, el texto va al último agente.
+  - Los nombres de agente son `perfil.N` (N es la sesión de Zed) y únicos.
+  - Los ids de las llamadas a herramientas se reescriben (`a<id>-<orig>`) para que dos agentes no choquen en el chat.
+- **Permisos de los hijos.** `forward` (se preguntan en Zed, reescribiendo sesión e id), `allow` o `deny`, en `.wari/config.json`.
+- **Pausas.** Una pausa de 400 ms o más se pregunta en Zed como permiso (`reanudar`/`cancelar`): Zed no tiene interfaz para un agente pausado y el turno quedaría mudo.
+  - Si no hay respuesta (cancelada o con error), se cancela el turno.
+  - Si se perdieron eventos, se pregunta igual.
+- **Pipelines** (`.wari/pipeline.json` o `.wari/pipelines/<nombre>.json`).
+  - Los gates son `session/request_permission` con tres opciones: seguir, revertir y parar.
+  - `session/cancel` despierta un gate pendiente.
+- **Registro en Zed.** `agent_servers` con `"type": "custom"`, ruta absoluta del binario y `"args": ["acp"]`. Un proceso supervisa una sola carpeta: la de su lanzamiento, que Zed hace en la raíz del proyecto. Si `session/new` trae otro `cwd` (por ejemplo, otra raíz de una ventana con varias), se avisa en el primer mensaje de esa sesión, en vez de abrir un supervisor por carpeta. El binario de Rust se instala en `~/.cargo/bin/wari` y el `wari` en Go de `~/.local/bin` sigue siendo el primero en el PATH.
+
+## 2026-12-09 · Revisiones cruzadas y CI
+- Cuatro revisiones de agy (Gemini 4 Neon, modo plan, en herdr). Cada hallazgo se verificó en el código antes de aplicarlo.
+  - **Tercera ronda:** ruta degradada de `proc`, cancelación en gates y durante el lanzamiento, tokens por turno, carpetas nuevas en `fs/write_text_file`.
+  - **Cuarta ronda:** contenido previo con escrituras concurrentes, índice git propio y huérfano, rutas bajo archivos y carpetas, enlaces al escribir, diálogo de pausa sin respuesta, git dentro del actor.
+  - Lo de macOS quedó como límite documentado (arriba).
+- **CI en GitHub Actions** sobre `main` y `rust-acp`:
+  - Linux y macOS corren `scripts/check.sh`.
+  - Windows corre `cargo build` y `clippy`.
+  - Sin acciones de terceros: la toolchain se instala con `rustup`.

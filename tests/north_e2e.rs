@@ -58,6 +58,18 @@ async fn session_with(
     option: PermissionOptionKind,
     abrupt: bool,
 ) -> Transcript {
+    session_full(dir, dir, prompts, option, abrupt).await
+}
+
+/// Como `session_with`, con la carpeta de la sesión (`cwd` de
+/// `session/new`) aparte de la del proceso (`dir`).
+async fn session_full(
+    dir: &std::path::Path,
+    cwd: &std::path::Path,
+    prompts: &[&str],
+    option: PermissionOptionKind,
+    abrupt: bool,
+) -> Transcript {
     let mut child = Command::new(env!("CARGO_BIN_EXE_wari"))
         .args(["acp"])
         .current_dir(dir)
@@ -78,6 +90,7 @@ async fn session_with(
     let mut out = Transcript::default();
     let out_ref = &mut out;
     let root = dir.to_path_buf();
+    let cwd = cwd.to_path_buf();
     let r = tokio::time::timeout(
         Duration::from_secs(30),
         Client
@@ -125,7 +138,7 @@ async fn session_with(
                         .block_task()
                         .await?;
                     let s = cx
-                        .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                        .send_request(NewSessionRequest::new(cwd.clone()))
                         .block_task()
                         .await?;
                     for p in &prompts {
@@ -476,7 +489,7 @@ async fn cancelar_desde_el_cliente_termina_el_turno() {
                     .block_task()
                     .await?;
                 let s = cx
-                    .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                    .send_request(NewSessionRequest::new(d.clone()))
                     .block_task()
                     .await?;
                 let sid = s.session_id.clone();
@@ -607,7 +620,7 @@ async fn cancelar_en_un_gate_sin_contestar_termina_el_pipeline() {
                         .block_task()
                         .await?;
                     let s = cx
-                        .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                        .send_request(NewSessionRequest::new(d.clone()))
                         .block_task()
                         .await?;
                     let sid = s.session_id.clone();
@@ -645,4 +658,20 @@ async fn cancelar_en_un_gate_sin_contestar_termina_el_pipeline() {
     .await;
     r.expect("timeout").expect("sesión");
     let _ = child.kill().await;
+}
+
+#[tokio::test]
+async fn una_sesion_de_otra_carpeta_avisa_una_vez() {
+    let d = project("otra-carpeta", "allow");
+    let t = session_full(
+        &d,
+        &std::env::temp_dir(),
+        &["/wari agents", "/wari agents"],
+        PermissionOptionKind::AllowOnce,
+        false,
+    )
+    .await;
+    assert!(t.texts[0].contains("WARI supervisa"), "{}", t.texts[0]);
+    assert!(t.texts[0].contains("Instalados"), "{}", t.texts[0]);
+    assert!(!t.texts[1].contains("WARI supervisa"), "{}", t.texts[1]);
 }

@@ -2,6 +2,12 @@
 
 Plan de ingeniería. Sustituye la versión didáctica anterior. El Go queda congelado en el tag `v0-go-tui` y es la referencia de comportamiento (`git show v0-go-tui:internal/proc/proc_unix.go`).
 
+**Estado (2026-12-09):** R0–R7 terminadas; detalle en `docs/progress.md`. Desviaciones respecto de este plan, con su motivo en `docs/decisions.md`:
+- Se añadieron instantáneas git por turno: los agentes reales escriben por su cuenta.
+- El watcher (`notify`) no está conectado.
+- No se ofrece `terminal` a los hijos.
+- No hay worktrees por agente.
+
 ## 1. Qué se construye
 
 Un binario `wari acp` que Zed lanza como **agente ACP** (cara norte) y que por detrás supervisa **agentes ACP hijos** (cara sur: `opencode acp`, `agy acp`, `claude-agent-acp`, `codex-acp`). El valor está en lo que Zed no hace:
