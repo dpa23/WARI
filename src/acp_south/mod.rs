@@ -47,18 +47,20 @@ impl Driver for AcpDriver {
         &self,
         text: String,
         events: mpsc::UnboundedSender<TurnEvent>,
-    ) -> BoxFuture<'_, TurnEnd> {
+    ) -> BoxFuture<'static, TurnEnd> {
+        // La orden sale ya (ver `Driver::prompt`); el futuro solo espera.
+        let (done, rx) = oneshot::channel();
+        let sent = self
+            .orders
+            .send(Order::Prompt { text, events, done })
+            .is_ok();
+        let process = self.process.clone();
         Box::pin(async move {
-            let (done, rx) = oneshot::channel();
-            if self
-                .orders
-                .send(Order::Prompt { text, events, done })
-                .is_err()
-            {
-                return TurnEnd::Failed(self.gone_reason());
+            if !sent {
+                return TurnEnd::Failed(gone_reason(&process));
             }
             rx.await
-                .unwrap_or_else(|_| TurnEnd::Failed(self.gone_reason()))
+                .unwrap_or_else(|_| TurnEnd::Failed(gone_reason(&process)))
         })
     }
 
@@ -79,15 +81,14 @@ impl Driver for AcpDriver {
     }
 }
 
-impl AcpDriver {
-    fn gone_reason(&self) -> String {
-        let tail = self.process.stderr_tail();
-        let tail = tail.trim();
-        if tail.is_empty() {
-            "el agente terminó".to_string()
-        } else {
-            format!("el agente terminó: {}", last_lines(tail, 5))
-        }
+/// Motivo de un turno fallido porque el hijo terminó: la cola de su stderr.
+fn gone_reason(process: &Process) -> String {
+    let tail = process.stderr_tail();
+    let tail = tail.trim();
+    if tail.is_empty() {
+        "el agente terminó".to_string()
+    } else {
+        format!("el agente terminó: {}", last_lines(tail, 5))
     }
 }
 
@@ -308,6 +309,7 @@ async fn run_session(
                         }
                         Order::Prompt { text, events, done } => {
                             let turn_events = events.clone();
+                            meter.begin_turn();
                             *slot.lock().expect("slot") = Some(events);
                             let req = PromptRequest::new(
                                 session_id.clone(),
@@ -319,8 +321,8 @@ async fn run_session(
                                 tokio::select! {
                                     r = &mut pending => break match r {
                                         Ok(resp) => {
-                                            // Total de la sesión, si el agente lo da.
-                                            if let Some(n) = resp.usage.as_ref().and_then(|u| meter.on_session_total(u.total_tokens)) {
+                                            // Total del turno, si el agente lo da.
+                                            if let Some(n) = resp.usage.as_ref().and_then(|u| meter.on_turn_total(u.total_tokens)) {
                                                 let _ = turn_events.send(TurnEvent::Tokens(n));
                                             }
                                             match resp.stop_reason {

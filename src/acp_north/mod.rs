@@ -14,9 +14,11 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Implementation,
-    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, RequestPermissionRequest, RequestPermissionResponse, SessionId,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallId,
+    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SessionId, SessionNotification,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 use tokio::sync::broadcast::error::RecvError;
@@ -24,9 +26,13 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::acp_south::{PermissionPolicy, SouthLauncher};
 use crate::config::{Config, Permissions};
 use crate::orch::{
-    AgentId, AgentSpec, AgentState, Handle, LoopLimits, OrchError, Supervisor, SupervisorConfig,
-    TurnEnd, TurnEvent, Update,
+    AgentId, AgentSpec, AgentState, BoxFuture, Handle, LoopLimits, OrchError, Supervisor,
+    SupervisorConfig, TurnEnd, TurnEvent, Update,
 };
+
+/// Cuánto debe durar una pausa para preguntar en Zed (si el turno acaba
+/// enseguida, no hay nada que decidir).
+const PAUSE_ASK_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
 use commands::Command;
 
 /// Cómo terminó el turno que se siguió en el chat.
@@ -52,6 +58,8 @@ struct Sess {
     busy: bool,
     /// Zed canceló el turno en curso, quizá antes de que el agente tuviera id.
     cancelled: bool,
+    /// Despierta lo que el turno espera de Zed (un gate) al cancelar.
+    cancel: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -123,6 +131,7 @@ impl North {
                 max_active: config.max_active,
                 loops: LoopLimits::default(),
                 root: Some(root),
+                snapshots: config.snapshots,
             },
             launcher,
         );
@@ -185,6 +194,7 @@ impl North {
                         match st.sessions.get_mut(&*n.session_id.0) {
                             Some(s) if s.busy => {
                                 s.cancelled = true;
+                                s.cancel.notify_waiters();
                                 s.active
                             }
                             _ => None,
@@ -396,6 +406,10 @@ impl North {
             send_text(cx, sid, format!("¿Qué le digo a @{profile}?"));
             return StopReason::EndTurn;
         }
+        if self.cancelled(key) {
+            // Cancelado antes de lanzar nada.
+            return StopReason::Cancelled;
+        }
         let mut rx = self.handle.subscribe();
         let mut id = None;
         if let Some(old) = existing {
@@ -482,6 +496,30 @@ impl North {
         }
     }
 
+    /// Aviso de cancelación de la sesión, ya armado: si Zed cancela después
+    /// de esta llamada, el futuro termina. `None` si la sesión ya está
+    /// cancelada (o no existe).
+    fn on_cancel(
+        &self,
+        key: &str,
+    ) -> Option<std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>> {
+        let notify = {
+            let st = self.state.lock().expect("estado");
+            let s = st.sessions.get(key)?;
+            if s.cancelled {
+                return None;
+            }
+            s.cancel.clone()
+        };
+        let mut fut = Box::pin(notify.notified_owned());
+        fut.as_mut().enable();
+        // Una cancelación entre la comprobación y `enable` no se pierde.
+        if self.cancelled(key) {
+            return None;
+        }
+        Some(fut)
+    }
+
     fn cancelled(&self, key: &str) -> bool {
         self.state
             .lock()
@@ -491,7 +529,10 @@ impl North {
             .is_some_and(|s| s.cancelled)
     }
 
-    /// Reenvía a Zed lo que hace el agente hasta que termina su turno.
+    /// Reenvía a Zed lo que hace el agente hasta que termina su turno. Si el
+    /// agente queda pausado (bucle, choque, `/wari pause`), pregunta en Zed si
+    /// reanudarlo o cancelar el turno: mientras el turno sigue abierto el chat
+    /// no admite otro mensaje.
     async fn stream(
         &self,
         cx: &ConnectionTo<Client>,
@@ -503,29 +544,48 @@ impl North {
         let mut started = false;
         let mut saw_running = false;
         let mut text = String::new();
+        let mut ask_at: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut dialog: Option<(String, BoxFuture<'static, Option<bool>>)> = None;
+        let mut asked = 0u32;
         let out = |stop, ok, text| Outcome { stop, ok, text };
-        loop {
-            let u = match rx.recv().await {
-                Ok(u) => u,
-                Err(RecvError::Lagged(n)) => {
-                    // Se perdieron eventos; si entre ellos estaba el final del
-                    // turno, no volverá a llegar.
-                    send_text(cx, sid, format!("\n\n_(se perdieron {n} eventos)_\n\n"));
-                    let state = self
-                        .handle
-                        .status()
-                        .await
-                        .ok()
-                        .and_then(|v| v.into_iter().find(|s| s.id == id))
-                        .map(|s| s.state);
-                    match state {
-                        Some(AgentState::Running | AgentState::Paused | AgentState::Queued) => {
-                            continue;
+        let outcome = loop {
+            let u = tokio::select! {
+                r = rx.recv() => match r {
+                    Ok(u) => u,
+                    Err(RecvError::Lagged(n)) => {
+                        // Se perdieron eventos; si entre ellos estaba el final del
+                        // turno, no volverá a llegar.
+                        send_text(cx, sid, format!("\n\n_(se perdieron {n} eventos)_\n\n"));
+                        match self.state_of(id).await {
+                            Some(AgentState::Running | AgentState::Paused | AgentState::Queued) => {
+                                continue;
+                            }
+                            _ => break out(StopReason::EndTurn, false, text),
                         }
-                        _ => return out(StopReason::EndTurn, false, text),
                     }
+                    Err(RecvError::Closed) => break out(StopReason::Cancelled, false, text),
+                },
+                () = maybe(&mut ask_at) => {
+                    ask_at = None;
+                    if dialog.is_none() && self.state_of(id).await == Some(AgentState::Paused) {
+                        asked += 1;
+                        dialog = Some(pause_dialog(cx, sid, id, name, asked));
+                    }
+                    continue;
                 }
-                Err(RecvError::Closed) => return out(StopReason::Cancelled, false, text),
+                choice = maybe_dialog(&mut dialog) => {
+                    dialog = None;
+                    match choice {
+                        Some(true) => {
+                            let _ = self.handle.resume(id).await;
+                        }
+                        Some(false) => {
+                            let _ = self.handle.cancel(id).await;
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
             };
             match u {
                 Update::Event { id: i, event } if i == id => match event {
@@ -553,21 +613,26 @@ impl North {
                     send_text(cx, sid, format!("\n\n⚠ {text}\n\n"))
                 }
                 Update::State { id: i, state } if i == id => match state {
-                    AgentState::Paused => send_text(cx, sid, "\n\n_⏸ pausado_\n\n".into()),
+                    AgentState::Paused => {
+                        send_text(cx, sid, "\n\n_⏸ pausado_\n\n".into());
+                        ask_at = Some(Box::pin(tokio::time::sleep(PAUSE_ASK_AFTER)));
+                    }
                     AgentState::Running if saw_running => {
+                        ask_at = None;
+                        settle_dialog(cx, sid, &mut dialog, ToolCallStatus::Completed);
                         send_text(cx, sid, "\n\n_▶ reanudado_\n\n".into())
                     }
                     AgentState::Running => saw_running = true,
                     // El motivo ya llegó como aviso.
-                    AgentState::Failed => return out(StopReason::EndTurn, false, text),
-                    AgentState::Stopped => return out(StopReason::Cancelled, false, text),
+                    AgentState::Failed => break out(StopReason::EndTurn, false, text),
+                    AgentState::Stopped => break out(StopReason::Cancelled, false, text),
                     AgentState::Idle if !saw_running => {
-                        return out(StopReason::EndTurn, false, text);
+                        break out(StopReason::EndTurn, false, text);
                     }
                     _ => {}
                 },
                 Update::TurnEnded { id: i, end } if i == id => {
-                    return match end {
+                    break match end {
                         TurnEnd::Completed => out(StopReason::EndTurn, true, text),
                         TurnEnd::Cancelled => out(StopReason::Cancelled, false, text),
                         TurnEnd::Failed(_) => out(StopReason::EndTurn, false, text),
@@ -575,7 +640,112 @@ impl North {
                 }
                 _ => {}
             }
-        }
+        };
+        // Un diálogo que ya no hace falta queda resuelto en el chat.
+        settle_dialog(cx, sid, &mut dialog, ToolCallStatus::Failed);
+        outcome
+    }
+
+    async fn state_of(&self, id: AgentId) -> Option<AgentState> {
+        self.handle
+            .status()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|s| s.state)
+    }
+}
+
+/// Espera a `f` si existe; si no, nunca.
+async fn maybe(f: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>) {
+    match f {
+        Some(f) => f.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn maybe_dialog(d: &mut Option<(String, BoxFuture<'static, Option<bool>>)>) -> Option<bool> {
+    match d {
+        Some((_, f)) => f.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Pregunta en Zed qué hacer con un agente pausado: `Some(true)` reanudar,
+/// `Some(false)` cancelar el turno, `None` sin respuesta. Devuelve también el
+/// id de la llamada que lo muestra.
+fn pause_dialog(
+    cx: &ConnectionTo<Client>,
+    sid: &SessionId,
+    id: AgentId,
+    name: &str,
+    n: u32,
+) -> (String, BoxFuture<'static, Option<bool>>) {
+    let call = format!("wari-pausa-{}-{n}", id.0);
+    let title = format!("@{name} está pausado: ¿reanudarlo?");
+    send_chunk(
+        cx,
+        sid,
+        SessionUpdate::ToolCall(
+            ToolCall::new(call.clone(), title.clone())
+                .kind(ToolKind::Think)
+                .status(ToolCallStatus::Pending),
+        ),
+    );
+    let req = RequestPermissionRequest::new(
+        sid.clone(),
+        ToolCallUpdate::new(call.clone(), ToolCallUpdateFields::new().title(title)),
+        vec![
+            PermissionOption::new("reanudar", "Reanudar", PermissionOptionKind::AllowOnce),
+            PermissionOption::new(
+                "cancelar",
+                "Cancelar el turno",
+                PermissionOptionKind::RejectOnce,
+            ),
+        ],
+    );
+    let (cx, sid, call2) = (cx.clone(), sid.clone(), call.clone());
+    let fut = Box::pin(async move {
+        let choice = match cx.send_request(req).block_task().await.map(|r| r.outcome) {
+            Ok(RequestPermissionOutcome::Selected(s)) => Some(&*s.option_id.0 == "reanudar"),
+            _ => None,
+        };
+        let status = if choice == Some(true) {
+            ToolCallStatus::Completed
+        } else {
+            ToolCallStatus::Failed
+        };
+        send_chunk(
+            &cx,
+            &sid,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                call2,
+                ToolCallUpdateFields::new().status(status),
+            )),
+        );
+        choice
+    });
+    (call, fut)
+}
+
+/// Marca como resuelto un diálogo de pausa pendiente y lo descarta: una
+/// respuesta tardía ya no hace nada.
+fn settle_dialog(
+    cx: &ConnectionTo<Client>,
+    sid: &SessionId,
+    dialog: &mut Option<(String, BoxFuture<'static, Option<bool>>)>,
+    status: ToolCallStatus,
+) {
+    if let Some((call, _)) = dialog.take() {
+        send_chunk(
+            cx,
+            sid,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                call,
+                ToolCallUpdateFields::new().status(status),
+            )),
+        );
     }
 }
 

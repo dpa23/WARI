@@ -32,6 +32,7 @@ fn sup(dir: &std::path::Path, policy: PermissionPolicy) -> Handle {
             max_active: 2,
             loops: LoopLimits::default(),
             root: Some(dir.to_path_buf()),
+            snapshots: true,
         },
         launcher,
     )
@@ -197,7 +198,7 @@ async fn bucle_de_herramientas_avisa_y_pausa_al_agente_real() {
     let dir = tmpdir("bucle");
     let h = sup(&dir, PermissionPolicy::AllowOnce);
     let mut rx = h.subscribe();
-    let a = h.submit(spec("a"), "loop").await.unwrap();
+    let a = h.submit(spec("a"), "loop 1500").await.unwrap();
     let mut aviso = false;
     let mut pausado = false;
     // El SIGSTOP puede llegar antes o después de que el eco termine su turno:
@@ -284,5 +285,26 @@ async fn permisos_segun_politica() {
     let mut rx = h.subscribe();
     let a = h.submit(spec("a"), "perm").await.unwrap();
     assert_eq!(collect_text(&mut rx, a).await, "permiso: no");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn escribir_en_una_carpeta_nueva_la_crea() {
+    let dir = tmpdir("carpeta");
+    let h = sup(&dir, PermissionPolicy::AllowOnce);
+    let mut rx = h.subscribe();
+    let a = h
+        .submit(spec("a"), "write src/nuevo/mod.rs hola")
+        .await
+        .unwrap();
+    assert_eq!(collect_text(&mut rx, a).await, "escrito src/nuevo/mod.rs");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/nuevo/mod.rs")).unwrap(),
+        "hola"
+    );
+    until(&h, a, AgentState::Idle).await;
+    // Revertir borra el archivo creado.
+    h.revert(a, Some(1), false).await.unwrap();
+    assert!(!dir.join("src/nuevo/mod.rs").exists());
     h.shutdown().await;
 }

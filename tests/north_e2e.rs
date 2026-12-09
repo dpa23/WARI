@@ -409,14 +409,49 @@ async fn las_herramientas_del_hijo_se_muestran_con_id_propio() {
     let d = project("herramientas", "forward");
     let r = session_with(
         &d,
-        &["@echo loop", "@echo perm"],
+        &["@echo tools", "@echo perm"],
         PermissionOptionKind::AllowOnce,
         false,
     )
     .await;
-    assert_eq!(r.calls, ["a1-t0", "a1-t1", "a1-t2"], "{:?}", r.calls);
+    assert_eq!(r.calls, ["a1-t0", "a1-t1"], "{:?}", r.calls);
     assert_eq!(r.permissions, ["a1-p1"]);
     assert!(r.texts[1].contains("permiso: si"), "{:?}", r.texts[1]);
+}
+
+#[tokio::test]
+async fn un_bucle_pausa_y_zed_decide_reanudar() {
+    let d = project("bucle-reanudar", "allow");
+    let r = session_with(
+        &d,
+        &["@echo loop 1500", "/wari status"],
+        PermissionOptionKind::AllowOnce,
+        false,
+    )
+    .await;
+    let t = &r.texts[0];
+    assert!(t.contains("bucle:") && t.contains("pausado"), "{t}");
+    assert!(
+        t.contains("reanudado") && t.contains("bucle enviado"),
+        "{t}"
+    );
+    assert_eq!(r.stops[0], StopReason::EndTurn);
+    assert_eq!(r.permissions, ["wari-pausa-1-1"], "{:?}", r.permissions);
+    assert!(r.texts[1].contains("Idle"), "{:?}", r.texts[1]);
+}
+
+#[tokio::test]
+async fn un_bucle_pausa_y_zed_decide_cancelar() {
+    let d = project("bucle-cancelar", "allow");
+    let r = session_with(
+        &d,
+        &["@echo loop 60000", "@echo ping"],
+        PermissionOptionKind::RejectOnce,
+        false,
+    )
+    .await;
+    assert_eq!(r.stops[0], StopReason::Cancelled, "{:?}", r.texts[0]);
+    assert!(r.texts[1].contains("pong"), "{:?}", r.texts[1]);
 }
 
 #[tokio::test]
@@ -469,6 +504,143 @@ async fn cancelar_desde_el_cliente_termina_el_turno() {
                 Ok(())
             },
         ),
+    )
+    .await;
+    r.expect("timeout").expect("sesión");
+    let _ = child.kill().await;
+}
+
+fn git_init(d: &std::path::Path) -> bool {
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(d)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[tokio::test]
+async fn revertir_lo_que_el_agente_escribio_por_su_cuenta() {
+    let d = project("por-su-cuenta", "allow");
+    if !git_init(&d) {
+        return; // sin git no hay instantáneas
+    }
+    std::fs::write(d.join("a.txt"), "antes").unwrap();
+    let r = session(
+        &d,
+        &[
+            "@echo rawwrite a.txt despues",
+            "@echo sneak b.txt nuevo",
+            "/wari diff 1 1",
+            "/wari diff 1 2",
+            "/wari revert 1 1",
+            "/wari revert 1 2",
+        ],
+        PermissionOptionKind::AllowOnce,
+    )
+    .await;
+    assert!(r[0].contains("por mi cuenta"), "{:?}", r[0]);
+    assert!(
+        r[2].contains("a.txt") && r[2].contains("Modified"),
+        "{:?}",
+        r[2]
+    );
+    assert!(
+        r[3].contains("b.txt") && r[3].contains("Added"),
+        "{:?}",
+        r[3]
+    );
+    assert!(r[4].contains("Restored"), "{:?}", r[4]);
+    assert!(r[5].contains("Deleted"), "{:?}", r[5]);
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "antes");
+    assert!(!d.join("b.txt").exists());
+    // El índice del usuario sigue intacto y git no ve los archivos de WARI.
+    let st = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&d)
+        .output()
+        .unwrap();
+    let st = String::from_utf8_lossy(&st.stdout);
+    assert!(
+        !st.contains("checkpoints") && !st.contains("git-index"),
+        "{st}"
+    );
+}
+
+#[tokio::test]
+async fn cancelar_en_un_gate_sin_contestar_termina_el_pipeline() {
+    let d = project("gate-cancelar", "allow");
+    std::fs::write(d.join("a.txt"), "antes").unwrap();
+    with_pipeline(&d);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wari"))
+        .args(["acp"])
+        .current_dir(&d)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let asked_h = asked.clone();
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        Client
+            .v1()
+            .on_receive_request(
+                async move |_req: RequestPermissionRequest, responder, cx| {
+                    // El cliente no contesta al gate: se queda con la petición.
+                    asked_h.notify_one();
+                    cx.spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                        responder.respond(RequestPermissionResponse::new(
+                            RequestPermissionOutcome::Cancelled,
+                        ))
+                    })
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(
+                ByteStreams::new(stdin.compat_write(), stdout.compat()),
+                async |cx| {
+                    cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let s = cx
+                        .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                        .block_task()
+                        .await?;
+                    let sid = s.session_id.clone();
+                    let run = cx
+                        .send_request(PromptRequest::new(
+                            sid.clone(),
+                            vec![ContentBlock::Text(TextContent::new(
+                                "/wari pipeline nuevo".to_string(),
+                            ))],
+                        ))
+                        .block_task();
+                    tokio::pin!(run);
+                    tokio::select! {
+                        _ = asked.notified() => {}
+                        r = &mut run => panic!("el pipeline acabó sin gate: {:?}", r.map(|r| r.stop_reason)),
+                    }
+                    cx.send_notification(
+                        agent_client_protocol::v1::schema::CancelNotification::new(sid.clone()),
+                    )?;
+                    let r = (&mut run).await?;
+                    assert_eq!(r.stop_reason, StopReason::Cancelled);
+                    // La sesión queda libre para otro turno.
+                    let r = cx
+                        .send_request(PromptRequest::new(
+                            sid.clone(),
+                            vec![ContentBlock::Text(TextContent::new("@echo ping".to_string()))],
+                        ))
+                        .block_task()
+                        .await?;
+                    assert_eq!(r.stop_reason, StopReason::EndTurn);
+                    Ok(())
+                },
+            ),
     )
     .await;
     r.expect("timeout").expect("sesión");

@@ -6,7 +6,12 @@
 //! - `write <ruta> <texto>` → escribe con `fs/write_text_file` del cliente
 //! - `hold <ms> <ruta> <texto>` → escribe y mantiene el turno abierto (cancelable)
 //! - `read <ruta>` → lee con `fs/read_text_file` del cliente
-//! - `loop` → tres llamadas idénticas a una herramienta
+//! - `rawwrite <ruta> <texto>` → escribe en disco por su cuenta y después
+//!   avisa con `fs/write_text_file` y un diff (como opencode)
+//! - `sneak <ruta> <texto>` → escribe en disco y solo lo muestra como diff
+//! - `loop [ms]` → tres llamadas idénticas a una herramienta; espera `ms`
+//!   (cancelable) antes de terminar el turno
+//! - `tools` → dos llamadas distintas a herramientas y la actualización de una
 //! - `sleep <ms>` → espera (cancelable)
 //! - `spawn` → lanza un nieto `sleep 300` y dice su pid
 //! - `perm` → pide un permiso y cuenta qué contestó el cliente
@@ -20,12 +25,12 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Diff, InitializeRequest,
     InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
     PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
     RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
-    UsageUpdate, WriteTextFileRequest,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, UsageUpdate, WriteTextFileRequest,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 use tokio::sync::Notify;
@@ -71,6 +76,10 @@ fn text(cx: &ConnectionTo<Client>, sid: &SessionId, s: impl Into<String>) {
             s,
         )))),
     );
+}
+
+fn words_first(input: &str) -> &str {
+    input.split_whitespace().next().unwrap_or("")
 }
 
 /// Sirve el agente de eco sobre el transporte dado (stdio en producción).
@@ -172,6 +181,30 @@ async fn run_prompt(
                 _ = cancel.notified() => return StopReason::Cancelled,
             }
         }
+        ("rawwrite" | "sneak", Some(path), body) => {
+            let body = body.unwrap_or("");
+            let abs = cwd.join(path);
+            let old = std::fs::read_to_string(&abs).ok();
+            if let Err(e) = std::fs::write(&abs, body) {
+                text(cx, &sid, format!("no se pudo escribir {path}: {e}"));
+                return StopReason::EndTurn;
+            }
+            if words_first(&input) == "rawwrite" {
+                let _ = write(cx, &sid, abs.clone(), path, body).await;
+            }
+            let mut diff = Diff::new(abs, body);
+            diff.old_text = old;
+            say(
+                cx,
+                &sid,
+                SessionUpdate::ToolCall(
+                    ToolCall::new("w1", format!("editar {path}"))
+                        .status(ToolCallStatus::Completed)
+                        .content(vec![ToolCallContent::Diff(diff)]),
+                ),
+            );
+            text(cx, &sid, format!("escrito por mi cuenta {path}"));
+        }
         ("read", Some(path), _) => {
             let r = cx
                 .send_request(ReadTextFileRequest::new(sid.clone(), path))
@@ -186,7 +219,7 @@ async fn run_prompt(
                 },
             );
         }
-        ("loop", ..) => {
+        ("loop", ms, _) => {
             for i in 0..3 {
                 say(
                     cx,
@@ -197,7 +230,32 @@ async fn run_prompt(
                     ),
                 );
             }
-            text(cx, &sid, "bucle enviado");
+            let d = Duration::from_millis(ms.and_then(|m| m.parse().ok()).unwrap_or(0));
+            tokio::select! {
+                _ = tokio::time::sleep(d) => text(cx, &sid, "bucle enviado"),
+                _ = cancel.notified() => return StopReason::Cancelled,
+            }
+        }
+        ("tools", ..) => {
+            for (i, p) in ["a.rs", "b.rs"].iter().enumerate() {
+                say(
+                    cx,
+                    &sid,
+                    SessionUpdate::ToolCall(
+                        ToolCall::new(format!("t{i}"), "leer")
+                            .raw_input(serde_json::json!({ "p": p })),
+                    ),
+                );
+            }
+            say(
+                cx,
+                &sid,
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                    "t0",
+                    ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+                )),
+            );
+            text(cx, &sid, "herramientas");
         }
         ("sleep", Some(ms), _) => {
             let d = Duration::from_millis(ms.parse().unwrap_or(0));

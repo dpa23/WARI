@@ -4,12 +4,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_client_protocol::v1::schema::{
     ClientCapabilities, FileSystemCapabilities, PermissionOptionKind, ReadTextFileRequest,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionUpdate, ToolKind,
+    SelectedPermissionOutcome, SessionUpdate, ToolCallContent, ToolCallLocation, ToolKind,
 };
 
 use crate::orch::{AgentId, BoxFuture, Gate, TurnEvent};
@@ -141,44 +140,70 @@ pub async fn write_text_file(
     };
     // La puerta devuelve la ruta canónica (dentro del proyecto), ya reclamada
     // y con su copia previa guardada.
-    let path = gate.write(&asked).await.map_err(internal)?;
+    let grant = gate.write(&asked).await.map_err(internal)?;
     let bytes = req.content.clone().into_bytes();
-    let p = path.clone();
-    tokio::task::spawn_blocking(move || crate::workspace::fs_ops::write_atomic(&p, &bytes))
+    let (p, root) = (grant.path.clone(), root.to_path_buf());
+    tokio::task::spawn_blocking(move || write_inside(&root, &p, &bytes))
         .await
         .map_err(|e| internal(e.to_string()))?
-        .map_err(|e| internal(format!("{}: {e}", path.display())))?;
-    gate.written(&path);
+        .map_err(|e| internal(format!("{}: {e}", grant.path.display())))?;
+    gate.written(&grant);
     Ok(())
 }
 
-/// Cuenta de tokens de un agente hijo.
+/// Escribe `path` creando las carpetas que falten, y comprueba que siguen
+/// dentro de `root` (una carpeta pudo cambiar por un enlace mientras tanto).
+fn write_inside(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        let canon = parent.canonicalize()?;
+        if !canon.starts_with(root.canonicalize()?) {
+            return Err(std::io::Error::other("fuera del proyecto"));
+        }
+    }
+    crate::workspace::fs_ops::write_atomic(path, bytes)
+}
+
+/// Cuenta de tokens de un agente hijo, por turno.
 ///
 /// ACP no tiene un dato estable de consumo: `UsageUpdate.used` es el tamaño
-/// del contexto, y el total por sesión (`PromptResponse.usage`) es inestable
-/// y opcional. Se usa el total cuando llega y, si no, el crecimiento del
-/// contexto como cota inferior.
+/// del contexto, y el uso que trae `PromptResponse.usage` es inestable,
+/// opcional y ambiguo (el campo dice "de este turno"; sus totales, "de la
+/// sesión"). Se cuenta el crecimiento del contexto durante el turno y, al
+/// acabar, lo que falte hasta el total que dé el agente tomado como del
+/// turno: así nunca se cuenta de menos (si el agente diera el acumulado de la
+/// sesión, el presupuesto se agotaría antes, no después).
 #[derive(Debug, Default)]
 pub struct TokenMeter {
-    /// Último tamaño de contexto visto.
-    context: AtomicU64,
-    /// Tokens ya informados al supervisor.
-    reported: AtomicU64,
+    /// (último tamaño de contexto visto, tokens informados en este turno)
+    inner: std::sync::Mutex<(u64, u64)>,
 }
 
 impl TokenMeter {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (u64, u64)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Empieza un turno.
+    pub fn begin_turn(&self) {
+        self.lock().1 = 0;
+    }
+
     fn on_context(&self, used: u64) -> Option<u64> {
-        let prev = self.context.swap(used, Ordering::Relaxed);
-        let grown = used.checked_sub(prev).filter(|n| *n > 0)?;
-        self.reported.fetch_add(grown, Ordering::Relaxed);
+        let mut g = self.lock();
+        let grown = used.checked_sub(g.0);
+        g.0 = used;
+        let grown = grown.filter(|n| *n > 0)?;
+        g.1 += grown;
         Some(grown)
     }
 
-    /// Total acumulado de la sesión según el agente: devuelve lo que falta
-    /// por informar.
-    pub fn on_session_total(&self, total: u64) -> Option<u64> {
-        let prev = self.reported.fetch_max(total, Ordering::Relaxed);
-        total.checked_sub(prev).filter(|n| *n > 0)
+    /// Total del turno según el agente: devuelve lo que falta por informar.
+    pub fn on_turn_total(&self, total: u64) -> Option<u64> {
+        let mut g = self.lock();
+        let missing = total.checked_sub(g.1).filter(|n| *n > 0)?;
+        g.1 = total;
+        Some(missing)
     }
 }
 
@@ -186,6 +211,37 @@ impl TokenMeter {
 /// diffs, planes). El supervisor no la interpreta.
 fn display(u: &SessionUpdate) -> TurnEvent {
     TurnEvent::Display(serde_json::to_value(u).unwrap_or(serde_json::Value::Null))
+}
+
+/// Archivos que una llamada a herramienta dice tocar: las ubicaciones de una
+/// edición (borrado, movimiento) y los diffs que muestra. Los agentes que
+/// escriben por su cuenta solo se delatan así.
+fn edits(
+    kind: Option<ToolKind>,
+    locations: Option<&Vec<ToolCallLocation>>,
+    content: Option<&Vec<ToolCallContent>>,
+) -> Vec<TurnEvent> {
+    let mut v = Vec::new();
+    if matches!(
+        kind,
+        Some(ToolKind::Edit | ToolKind::Delete | ToolKind::Move)
+    ) {
+        v.extend(locations.into_iter().flatten().map(|l| TurnEvent::Edit {
+            path: l.path.clone(),
+        }));
+    }
+    for c in content.into_iter().flatten() {
+        if let ToolCallContent::Diff(d) = c
+            && !v
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Edit { path } if *path == d.path))
+        {
+            v.push(TurnEvent::Edit {
+                path: d.path.clone(),
+            });
+        }
+    }
+    v
 }
 
 /// Traduce una actualización de sesión a eventos.
@@ -212,14 +268,16 @@ pub fn events_from_update(u: &SessionUpdate, meter: &TokenMeter) -> Vec<TurnEven
                     input: tc.raw_input.clone().unwrap_or(serde_json::Value::Null),
                 },
             ];
-            if matches!(tc.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move) {
-                v.extend(tc.locations.iter().map(|l| TurnEvent::Edit {
-                    path: l.path.clone(),
-                }));
-            }
+            v.extend(edits(Some(tc.kind), Some(&tc.locations), Some(&tc.content)));
             v
         }
-        SessionUpdate::ToolCallUpdate(_) | SessionUpdate::Plan(_) => vec![display(u)],
+        SessionUpdate::ToolCallUpdate(tu) => {
+            let f = &tu.fields;
+            let mut v = vec![display(u)];
+            v.extend(edits(f.kind, f.locations.as_ref(), f.content.as_ref()));
+            v
+        }
+        SessionUpdate::Plan(_) => vec![display(u)],
         SessionUpdate::UsageUpdate(us) => meter
             .on_context(us.used)
             .map(TurnEvent::Tokens)
@@ -279,11 +337,12 @@ mod tests {
     }
 
     #[test]
-    fn tokens_por_contexto_y_total_de_sesion() {
+    fn tokens_por_contexto_y_total_del_turno() {
         let m = TokenMeter::default();
         let up = |n| {
             SessionUpdate::UsageUpdate(agent_client_protocol::v1::schema::UsageUpdate::new(n, 1000))
         };
+        m.begin_turn();
         assert_eq!(
             events_from_update(&up(100), &m),
             vec![TurnEvent::Tokens(100)]
@@ -293,10 +352,39 @@ mod tests {
             vec![TurnEvent::Tokens(150)]
         );
         assert!(events_from_update(&up(50), &m).is_empty());
-        // El total de la sesión manda: falta lo que no se había contado.
-        assert_eq!(m.on_session_total(1000), Some(750));
-        assert_eq!(m.on_session_total(900), None);
-        assert_eq!(m.on_session_total(1200), Some(200));
+        // Al acabar el turno, lo que falte hasta el total que da el agente.
+        assert_eq!(m.on_turn_total(1000), Some(750));
+        // Turno 2: el total es del turno, no se compara con el anterior.
+        m.begin_turn();
+        assert_eq!(
+            events_from_update(&up(300), &m),
+            vec![TurnEvent::Tokens(250)]
+        );
+        assert_eq!(m.on_turn_total(800), Some(550));
+        m.begin_turn();
+        assert_eq!(m.on_turn_total(0), None);
+    }
+
+    #[test]
+    fn los_diffs_delatan_ediciones_aunque_no_haya_ubicaciones() {
+        use agent_client_protocol::v1::schema::{
+            Diff, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+        };
+        let m = TokenMeter::default();
+        let up = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            "t1",
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Completed)
+                .content(vec![ToolCallContent::Diff(Diff::new("main.rs", "nuevo"))]),
+        ));
+        let ev = events_from_update(&up, &m);
+        assert!(matches!(ev[0], TurnEvent::Display(_)));
+        assert_eq!(
+            ev[1],
+            TurnEvent::Edit {
+                path: "main.rs".into()
+            }
+        );
     }
 
     #[test]

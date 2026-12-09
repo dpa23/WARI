@@ -6,6 +6,7 @@
 
 pub mod checkpoint;
 pub mod owner;
+pub mod snapshot;
 pub mod watcher;
 
 /// Operaciones de archivo reutilizables.

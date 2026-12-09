@@ -134,7 +134,7 @@ impl North {
             if !step.mode.gated() {
                 continue;
             }
-            let decision = self.gate(cx, sid, id, i, &step.name, &next.name).await;
+            let decision = self.gate(cx, sid, key, id, i, &step.name, &next.name).await;
             if self.cancelled(key) {
                 send_text(cx, sid, "\n\nPipeline cancelado.".into());
                 return StopReason::Cancelled;
@@ -167,10 +167,12 @@ impl North {
     }
 
     /// Muestra el resumen del paso y pregunta si seguir.
+    #[allow(clippy::too_many_arguments)]
     async fn gate(
         &self,
         cx: &ConnectionTo<Client>,
         sid: &SessionId,
+        key: &str,
         id: AgentId,
         i: usize,
         step: &str,
@@ -225,8 +227,16 @@ impl North {
                 ),
             ],
         );
-        let decision = match cx.send_request(req).block_task().await.map(|r| r.outcome) {
-            Ok(RequestPermissionOutcome::Selected(s)) => match &*s.option_id.0 {
+        // Si Zed cancela el turno sin contestar al gate, no se espera más.
+        let answer = match self.on_cancel(key) {
+            None => None,
+            Some(cancelled) => tokio::select! {
+                r = cx.send_request(req).block_task() => Some(r),
+                _ = cancelled => None,
+            },
+        };
+        let decision = match answer.and_then(|r| r.ok()).map(|r| r.outcome) {
+            Some(RequestPermissionOutcome::Selected(s)) => match &*s.option_id.0 {
                 "seguir" => Gate::Go,
                 "revertir" => Gate::RevertAndStop,
                 _ => Gate::Stop,

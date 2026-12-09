@@ -29,6 +29,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::snapshot::{Prev, Snapshots};
+
+/// De dónde sale el contenido previo de un archivo al guardarlo.
+#[derive(Clone, Copy)]
+pub enum Base<'a> {
+    /// El disco en este momento. Si el agente ya escribió por su cuenta, es
+    /// lo que escribió: solo vale si la copia se hace antes de escribir.
+    Disk,
+    /// La instantánea git del inicio del turno; si no sirve para la ruta
+    /// (ignorada, enlace, …), el disco.
+    Snapshot(&'a Snapshots, &'a str),
+}
+
 pub type Result<T> = std::result::Result<T, CheckpointError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +98,18 @@ struct Record {
     /// Último contenido escrito registrado; `None` si no se registró.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     written: Option<FileState>,
+}
+
+impl Record {
+    fn absent() -> Record {
+        Record {
+            existed: false,
+            mode: None,
+            prev_sha256: None,
+            blob: None,
+            written: None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -174,6 +199,11 @@ impl CheckpointStore {
     /// Copia el contenido previo de `path` (o registra que no existía) la
     /// primera vez por (agente, turno, ruta); las siguientes no hacen nada.
     pub fn save(&self, agent: &str, turn: u32, path: &Path) -> Result<()> {
+        self.save_from(agent, turn, path, Base::Disk)
+    }
+
+    /// Como [`save`](Self::save), tomando el contenido previo de `base`.
+    pub fn save_from(&self, agent: &str, turn: u32, path: &Path, base: Base<'_>) -> Result<()> {
         validate_name(agent)?;
         let r = self.resolve(path, true)?;
         let dir = self.turn_dir(agent, turn);
@@ -181,35 +211,78 @@ impl CheckpointStore {
         if m.files.contains_key(&r.rel) {
             return Ok(());
         }
-        let rec = match fs::symlink_metadata(&r.abs) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Record {
-                existed: false,
-                mode: None,
-                prev_sha256: None,
-                blob: None,
-                written: None,
-            },
-            Err(e) => return Err(io_err("stat", &r.abs)(e)),
-            Ok(md) if !md.is_file() => return Err(CheckpointError::NotAFile(r.abs)),
-            Ok(md) => {
-                let bytes = fs::read(&r.abs).map_err(io_err("leer", &r.abs))?;
-                let blob = hex_sha(r.rel.as_bytes());
-                let blobs = dir.join("blobs");
-                self.ensure_dir(&blobs)?;
-                write_atomic(&blobs.join(&blob), &bytes)
-                    .map_err(io_err("guardar copia", &blobs))?;
-                Record {
-                    existed: true,
-                    mode: mode_of(&md),
-                    prev_sha256: Some(hex_sha(&bytes)),
-                    blob: Some(blob),
-                    written: None,
-                }
+        let from_tree = match base {
+            Base::Snapshot(snaps, tree) => snaps.read(tree, &r.rel).ok().flatten(),
+            Base::Disk => None,
+        };
+        let rec = match from_tree {
+            Some(Prev::Absent) => Record::absent(),
+            Some(Prev::File { bytes, executable }) => {
+                // El modo actual si el archivo sigue ahí (más exacto que git).
+                let mode = fs::symlink_metadata(&r.abs)
+                    .ok()
+                    .filter(|md| md.is_file())
+                    .and_then(|md| mode_of(&md))
+                    .or(Some(if executable { 0o755 } else { 0o644 }));
+                self.record_bytes(&dir, &r.rel, &bytes, mode)?
             }
+            None => match fs::symlink_metadata(&r.abs) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Record::absent(),
+                Err(e) => return Err(io_err("stat", &r.abs)(e)),
+                Ok(md) if !md.is_file() => return Err(CheckpointError::NotAFile(r.abs)),
+                Ok(md) => {
+                    let bytes = fs::read(&r.abs).map_err(io_err("leer", &r.abs))?;
+                    self.record_bytes(&dir, &r.rel, &bytes, mode_of(&md))?
+                }
+            },
         };
         m.files.insert(r.rel, rec);
         self.ensure_dir(&dir)?;
         store_manifest(&dir, &m)
+    }
+
+    /// Guarda la copia de `bytes` y devuelve su registro.
+    fn record_bytes(
+        &self,
+        dir: &Path,
+        rel: &str,
+        bytes: &[u8],
+        mode: Option<u32>,
+    ) -> Result<Record> {
+        let blob = hex_sha(rel.as_bytes());
+        let blobs = dir.join("blobs");
+        self.ensure_dir(&blobs)?;
+        write_atomic(&blobs.join(&blob), bytes).map_err(io_err("guardar copia", &blobs))?;
+        Ok(Record {
+            existed: true,
+            mode,
+            prev_sha256: Some(hex_sha(bytes)),
+            blob: Some(blob),
+            written: None,
+        })
+    }
+
+    /// Al terminar el turno: lo que el turno dejó en cada archivo sin
+    /// "último escrito" (el agente escribió por su cuenta) pasa a serlo, para
+    /// que `revert` detecte los cambios de terceros posteriores.
+    pub fn seal(&self, agent: &str, turn: u32) -> Result<()> {
+        validate_name(agent)?;
+        let dir = self.turn_dir(agent, turn);
+        let Some(mut m) = load_manifest(&dir)? else {
+            return Ok(());
+        };
+        let mut changed = false;
+        for (rel, rec) in m.files.iter_mut() {
+            if rec.written.is_none() {
+                let r = self.resolve(Path::new(rel), false)?;
+                rec.written = Some(state_of(&r.abs)?);
+                changed = true;
+            }
+        }
+        if changed {
+            store_manifest(&dir, &m)?;
+        }
+        Ok(())
     }
 
     /// Registra el contenido actual de `path` como "último escrito" por el
@@ -650,6 +723,58 @@ mod tests {
 
     fn read(root: &Path, rel: &str) -> String {
         fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    fn git_repo(t: &TempDir) -> Option<Snapshots> {
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(t.path())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok { Snapshots::open(t.path()) } else { None }
+    }
+
+    #[test]
+    fn con_instantanea_el_previo_es_el_del_inicio_del_turno_aunque_el_agente_ya_escribiera() {
+        let t = TempDir::new("cp-snap");
+        let Some(snaps) = git_repo(&t) else {
+            return; // sin git
+        };
+        let s = CheckpointStore::new(t.path());
+        let a = write(t.path(), "a.txt", "antes");
+        let tree = snaps.take().unwrap();
+        // El agente escribe por su cuenta y crea otro; WARI se entera después.
+        fs::write(&a, "después").unwrap();
+        let b = write(t.path(), "b.txt", "nuevo");
+        s.save_from("oc", 1, &a, Base::Snapshot(&snaps, &tree))
+            .unwrap();
+        s.save_from("oc", 1, &b, Base::Snapshot(&snaps, &tree))
+            .unwrap();
+        s.seal("oc", 1).unwrap();
+        let d = s.diff_summary("oc", 1).unwrap();
+        assert_eq!(d[0].kind, DiffKind::Modified);
+        assert_eq!(d[1].kind, DiffKind::Added);
+        let out = s.revert("oc", 1).unwrap();
+        assert_eq!(out[0].action, RevertAction::Restored);
+        assert_eq!(out[1].action, RevertAction::Deleted);
+        assert_eq!(read(t.path(), "a.txt"), "antes");
+        assert!(!b.exists());
+    }
+
+    #[test]
+    fn sellar_detecta_cambios_de_terceros_tras_el_turno() {
+        let t = TempDir::new("cp-seal");
+        let s = CheckpointStore::new(t.path());
+        let a = write(t.path(), "a.txt", "antes");
+        s.save("oc", 1, &a).unwrap();
+        fs::write(&a, "del agente").unwrap();
+        s.seal("oc", 1).unwrap();
+        fs::write(&a, "del autor").unwrap();
+        assert!(matches!(
+            s.revert("oc", 1),
+            Err(CheckpointError::Diverged(_))
+        ));
+        assert_eq!(read(t.path(), "a.txt"), "del autor");
     }
 
     #[test]

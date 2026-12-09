@@ -491,10 +491,15 @@ async fn reap(
             Err(_) => no_exit,
         }
     } else {
-        // No se pudo observar al líder sin recolectarlo: ruta degradada. Se
-        // pierde la garantía contra la reutilización del PGID, así que no se
-        // señala al grupo tras recolectar.
+        // No se pudo observar al líder sin recolectarlo (p. ej. un Unix sin
+        // `waitid` con WNOWAIT): ruta degradada. Se recolecta y después se
+        // limpia el grupo igualmente: mientras le queden miembros, POSIX no
+        // reutiliza su PGID, así que el riesgo se limita a que se vacíe justo
+        // entre la comprobación y la señal. Dejar nietos vivos sería peor.
         let exit = child.wait().await.map(exit_from).unwrap_or(no_exit);
+        if inner.escalation().wait_for(|done| *done).await.is_err() {
+            inner.kill_if_alive();
+        }
         *lock(&inner.gone) = true;
         exit
     };

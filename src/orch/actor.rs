@@ -14,8 +14,9 @@ use super::{
     AgentId, AgentSpec, AgentState, Driver, Launcher, NoticeKind, OrchError, Snapshot, TurnEnd,
     TurnEvent, Update,
 };
-use crate::workspace::checkpoint::{CheckpointStore, DiffEntry, RevertedFile};
+use crate::workspace::checkpoint::{Base, CheckpointStore, DiffEntry, RevertedFile};
 use crate::workspace::owner::OwnerTable;
+use crate::workspace::snapshot::Snapshots;
 
 #[derive(Debug, Clone)]
 pub struct SupervisorConfig {
@@ -24,6 +25,10 @@ pub struct SupervisorConfig {
     pub loops: LoopLimits,
     /// Raíz del proyecto: activa propiedad por ruta relativa y checkpoints.
     pub root: Option<std::path::PathBuf>,
+    /// Instantánea git del proyecto al empezar cada turno (si la raíz está
+    /// en un repositorio): da el contenido previo aunque el agente escriba
+    /// por su cuenta.
+    pub snapshots: bool,
 }
 
 impl Default for SupervisorConfig {
@@ -32,6 +37,7 @@ impl Default for SupervisorConfig {
             max_active: 2,
             loops: LoopLimits::default(),
             root: None,
+            snapshots: true,
         }
     }
 }
@@ -71,6 +77,14 @@ enum Cmd {
     Written {
         id: AgentId,
         path: std::path::PathBuf,
+        turn: u32,
+    },
+    /// La instantánea del turno está lista: ya se puede enviar el prompt.
+    TurnTree {
+        id: AgentId,
+        seq: u64,
+        tree: Result<String, String>,
+        text: String,
     },
     Diff {
         id: AgentId,
@@ -86,7 +100,7 @@ enum Cmd {
     GateWrite {
         id: AgentId,
         path: std::path::PathBuf,
-        reply: oneshot::Sender<Result<std::path::PathBuf, String>>,
+        reply: oneshot::Sender<Result<Grant, String>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -94,6 +108,8 @@ enum Cmd {
     // Internos (los envían las tareas de turno y de lanzamiento).
     Launched {
         id: AgentId,
+        /// Número de lanzamiento: descarta el resultado de uno abortado.
+        launch: u64,
         result: Result<Arc<dyn Driver>, String>,
     },
     Event {
@@ -230,6 +246,25 @@ struct Agent {
     /// Lanzamiento en curso (proceso + handshake ACP). Abortarlo suelta el
     /// proceso, cuyo `Drop` mata al grupo.
     launch: Option<tokio::task::JoinHandle<()>>,
+    /// Instantánea git del turno en curso.
+    tree: Option<String>,
+    /// El prompt del turno en curso ya salió hacia el driver.
+    prompted: bool,
+    /// Se pidió cancelar antes de enviar el prompt.
+    cancel_pending: bool,
+    /// Ya se avisó de que la instantánea falló (una vez por agente).
+    snap_warned: bool,
+    /// Número del último lanzamiento (ver `Cmd::Launched`).
+    launch_seq: u64,
+}
+
+/// Permiso de escritura concedido por la puerta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// Ruta canónica (dentro del proyecto) en la que escribir.
+    pub path: std::path::PathBuf,
+    /// Turno al que pertenece la escritura.
+    pub turn: u32,
 }
 
 /// Puerta de escritura de un agente: el broker de `acp_south` la consulta
@@ -241,10 +276,10 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// Reclama el archivo y guarda su checkpoint. Devuelve la ruta canónica
-    /// donde escribir; `Err` es el motivo de la negativa (choque con otro
+    /// Reclama el archivo y guarda su checkpoint. Devuelve dónde escribir y
+    /// en qué turno; `Err` es el motivo de la negativa (choque con otro
     /// agente, archivo fuera del proyecto, agente parado, …).
-    pub async fn write(&self, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    pub async fn write(&self, path: &std::path::Path) -> Result<Grant, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Cmd::GateWrite {
@@ -258,10 +293,11 @@ impl Gate {
     }
 
     /// Registra lo escrito, para que revertir detecte cambios de terceros.
-    pub fn written(&self, path: &std::path::Path) {
+    pub fn written(&self, grant: &Grant) {
         let _ = self.tx.send(Cmd::Written {
             id: self.id,
-            path: path.to_path_buf(),
+            path: grant.path.clone(),
+            turn: grant.turn,
         });
     }
 }
@@ -304,6 +340,15 @@ impl Supervisor {
                 .root
                 .as_deref()
                 .map_or_else(OwnerTable::new, OwnerTable::with_root),
+            snapshots: if config.snapshots {
+                config
+                    .root
+                    .as_deref()
+                    .and_then(Snapshots::open)
+                    .map(Arc::new)
+            } else {
+                None
+            },
             checkpoints: config.root.as_deref().map(|r| {
                 CheckpointStore::new(r)
                     .in_run(&run_id())
@@ -327,6 +372,7 @@ struct State {
     next_id: u32,
     owners: OwnerTable,
     checkpoints: Option<CheckpointStore>,
+    snapshots: Option<Arc<Snapshots>>,
     closing: bool,
 }
 
@@ -400,11 +446,17 @@ impl State {
                 v.sort_by_key(|s| s.id);
                 let _ = reply.send(v);
             }
-            Cmd::Launched { id, result } => self.launched(id, result),
+            Cmd::Launched { id, launch, result } => self.launched(id, launch, result),
             Cmd::Event { id, seq, event } => self.event(id, seq, event),
             Cmd::TurnDone { id, seq, end } => self.turn_done(id, seq, end),
             Cmd::TimeCheck { id, seq } => self.time_check(id, seq),
-            Cmd::Written { id, path } => self.written(id, &path),
+            Cmd::Written { id, path, turn } => self.written(id, &path, turn),
+            Cmd::TurnTree {
+                id,
+                seq,
+                tree,
+                text,
+            } => self.turn_tree(id, seq, tree, text),
             Cmd::Diff { id, turn, reply } => {
                 let _ = reply.send(self.diff(id, turn));
             }
@@ -464,6 +516,11 @@ impl State {
             note: None,
             stopping: false,
             launch: None,
+            tree: None,
+            prompted: false,
+            cancel_pending: false,
+            snap_warned: false,
+            launch_seq: 0,
         };
         self.agents.insert(id, agent);
         self.emit(Update::State {
@@ -540,34 +597,36 @@ impl State {
                         },
                     );
                     let tx = self.tx.clone();
+                    a.launch_seq += 1;
+                    let launch = a.launch_seq;
                     a.launch = Some(tokio::spawn(async move {
                         let result = fut.await;
-                        let _ = tx.send(Cmd::Launched { id, result });
+                        let _ = tx.send(Cmd::Launched { id, launch, result });
                     }));
                 }
             }
         }
     }
 
-    fn launched(&mut self, id: AgentId, result: Result<Arc<dyn Driver>, String>) {
+    fn launched(&mut self, id: AgentId, launch: u64, result: Result<Arc<dyn Driver>, String>) {
         let Some(a) = self.agents.get_mut(&id) else {
             if let Ok(d) = result {
                 tokio::spawn(async move { d.shutdown().await });
             }
             return;
         };
-        a.launch = None;
-        if a.stopping || self.closing {
+        if a.launch_seq != launch || a.stopping || self.closing {
+            // Abortado (cancelado o parado) o cerrando: el resultado sobra.
             if let Ok(d) = result {
                 tokio::spawn(async move { d.shutdown().await });
             }
             return;
         }
+        a.launch = None;
         match result {
             Ok(d) => {
                 a.driver = Some(d.clone());
                 if !self.start_turn(id, d) {
-                    // Se canceló mientras se lanzaba: queda en reposo y suelta el cupo.
                     self.pump();
                 }
             }
@@ -593,21 +652,82 @@ impl State {
         a.seq += 1;
         a.usage.turns += 1;
         a.running_since = Some(Instant::now());
+        a.tree = None;
+        a.prompted = false;
+        a.cancel_pending = false;
         let seq = a.seq;
         let left = a.usage.time_left(&a.spec.budget);
         self.set_state(id, AgentState::Running);
-        self.spawn_turn(id, seq, driver, text);
         if let Some(left) = left {
             self.arm_timer(id, seq, left);
+        }
+        match self.snapshots.clone() {
+            // Primero la instantánea (fuera del actor); el prompt sale al
+            // recibirla, en `turn_tree`.
+            Some(snaps) => {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    let tree = tokio::task::spawn_blocking(move || snaps.take())
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    let _ = tx.send(Cmd::TurnTree {
+                        id,
+                        seq,
+                        tree,
+                        text,
+                    });
+                });
+            }
+            None => self.send_prompt(id, seq, driver, text),
         }
         true
     }
 
-    fn spawn_turn(&self, id: AgentId, seq: u64, driver: Arc<dyn Driver>, text: String) {
+    fn turn_tree(&mut self, id: AgentId, seq: u64, tree: Result<String, String>, text: String) {
+        let Some(a) = self.agents.get_mut(&id) else {
+            return;
+        };
+        if a.seq != seq || a.stopping || a.prompted {
+            return;
+        }
+        let Some(driver) = a.driver.clone() else {
+            return;
+        };
+        let mut warn = None;
+        match tree {
+            Ok(t) => a.tree = Some(t),
+            Err(e) if !a.snap_warned => {
+                a.snap_warned = true;
+                warn = Some(format!(
+                    "{}: sin instantánea git ({e}); para revertir se usará el disco",
+                    a.spec.name
+                ));
+            }
+            Err(_) => {}
+        }
+        if let Some(text) = warn {
+            self.notice(id, NoticeKind::Error, text);
+        }
+        if self.agents.get(&id).is_some_and(|a| a.cancel_pending) {
+            // Cancelado mientras se tomaba la instantánea: el turno no llega
+            // a enviarse.
+            self.turn_done(id, seq, TurnEnd::Cancelled);
+            return;
+        }
+        self.send_prompt(id, seq, driver, text);
+    }
+
+    /// Envía el prompt desde el actor (ver `Driver::prompt`) y sigue el turno
+    /// en otra tarea.
+    fn send_prompt(&mut self, id: AgentId, seq: u64, driver: Arc<dyn Driver>, text: String) {
+        if let Some(a) = self.agents.get_mut(&id) {
+            a.prompted = true;
+        }
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let turn = driver.prompt(text, ev_tx);
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-            let turn = driver.prompt(text, ev_tx);
             tokio::pin!(turn);
             let end = loop {
                 tokio::select! {
@@ -627,6 +747,20 @@ impl State {
             }
             let _ = tx.send(Cmd::TurnDone { id, seq, end });
         });
+    }
+
+    /// Cancela el turno en curso: si el prompt aún no salió, lo deja anotado.
+    fn cancel_turn(&mut self, id: AgentId) {
+        let Some(a) = self.agents.get_mut(&id) else {
+            return;
+        };
+        if !a.prompted {
+            a.cancel_pending = true;
+            return;
+        }
+        if let Some(d) = a.driver.clone() {
+            d.cancel();
+        }
     }
 
     fn arm_timer(&self, id: AgentId, seq: u64, left: Duration) {
@@ -671,9 +805,7 @@ impl State {
         self.notice(id, NoticeKind::Budget, text);
         // Congelado no atendería la cancelación.
         self.thaw(id);
-        if let Some(d) = self.agents.get(&id).and_then(|a| a.driver.clone()) {
-            d.cancel();
-        }
+        self.cancel_turn(id);
     }
 
     /// Si está pausado, lo reanuda (para que atienda una cancelación) con el
@@ -705,6 +837,7 @@ impl State {
         }
         let mut pause_reason: Option<(NoticeKind, String)> = None;
         let mut over = None;
+        let mut touched = None;
         match &event {
             TurnEvent::Tokens(n) => {
                 a.usage.tokens += n;
@@ -730,35 +863,18 @@ impl State {
                 }
             }
             TurnEvent::Edit { path } => {
-                a.detector.note_edit();
-                let name = a.spec.name.clone();
-                // Solo cuenta lo que cae dentro del proyecto, con la misma
-                // clave que la puerta de escritura.
-                let key = match &self.checkpoints {
-                    Some(store) => store.resolve_path(path).ok().map(|(_, rel)| rel.into()),
-                    None => Some(path.clone()),
-                };
-                let claim = match &key {
-                    Some(k) => self.owners.claim(&name, k),
-                    None => Ok(()),
-                };
-                match claim {
-                    Ok(()) => {}
-                    Err(c) => {
-                        pause_reason = Some((
-                            NoticeKind::Conflict,
-                            format!(
-                                "choque: {name} quiere editar {} pero es de {}; pausado",
-                                c.path.display(),
-                                c.owner
-                            ),
-                        ));
-                    }
-                }
+                // Después de emitir el evento: reclama y guarda la copia previa
+                // (de la instantánea, porque el agente pudo escribir ya).
+                touched = Some(path.clone());
             }
             _ => {}
         }
         self.emit(Update::Event { id, event });
+        if let Some(path) = touched {
+            // Los errores (fuera del proyecto, no es un archivo) no detienen
+            // al agente; un choque ya pausa y avisa dentro de `touch`.
+            let _ = self.touch(id, &path);
+        }
         if let Some(e) = over {
             self.exceed(id, e);
         }
@@ -770,29 +886,47 @@ impl State {
 
     /// Antes de que un agente escriba: propiedad y copia previa. Devuelve la
     /// ruta canónica en la que escribir.
-    fn gate_write(
-        &mut self,
-        id: AgentId,
-        path: &std::path::Path,
-    ) -> Result<std::path::PathBuf, String> {
+    fn gate_write(&mut self, id: AgentId, path: &std::path::Path) -> Result<Grant, String> {
+        let Some(a) = self.agents.get(&id) else {
+            return Err("agente desconocido".into());
+        };
+        if a.stopping || !matches!(a.state, AgentState::Running | AgentState::Paused) {
+            return Err(format!("{} no tiene un turno en curso", a.spec.name));
+        }
+        if self.checkpoints.is_none() {
+            return Err("sin proyecto: WARI no escribe fuera de un proyecto".into());
+        }
+        let turn = a.usage.turns;
+        self.touch(id, path).map(|path| Grant { path, turn })
+    }
+
+    /// El agente toca `path` en su turno: lo reclama y guarda su contenido
+    /// previo en el checkpoint del turno (de la instantánea del inicio del
+    /// turno si la hay). Un choque con otro dueño pausa y avisa. Devuelve la
+    /// ruta canónica.
+    fn touch(&mut self, id: AgentId, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
         let Some(a) = self.agents.get_mut(&id) else {
             return Err("agente desconocido".into());
         };
         if a.stopping || !matches!(a.state, AgentState::Running | AgentState::Paused) {
             return Err(format!("{} no tiene un turno en curso", a.spec.name));
         }
-        let Some(store) = &self.checkpoints else {
-            return Err("sin proyecto: WARI no escribe fuera de un proyecto".into());
-        };
         let name = a.spec.name.clone();
         let turn = a.usage.turns;
-        let (abs, rel) = store.resolve_path(path).map_err(|e| e.to_string())?;
+        let tree = a.tree.clone();
         a.detector.note_edit();
-        let rel_path = std::path::Path::new(&rel);
-        let already_mine = self.owners.owner_of(rel_path) == Some(name.as_str());
-        if let Err(c) = self.owners.claim(&name, rel_path) {
+        // Con proyecto, la clave es la ruta relativa canónica; sin él, la ruta tal cual.
+        let (abs, key) = match &self.checkpoints {
+            Some(store) => {
+                let (abs, rel) = store.resolve_path(path).map_err(|e| e.to_string())?;
+                (abs, std::path::PathBuf::from(rel))
+            }
+            None => (path.to_path_buf(), path.to_path_buf()),
+        };
+        let already_mine = self.owners.owner_of(&key) == Some(name.as_str());
+        if let Err(c) = self.owners.claim(&name, &key) {
             let text = format!(
-                "choque: {name} quiere editar {} pero es de {}",
+                "choque: {name} quiere editar {} pero es de {}; pausado",
                 c.path.display(),
                 c.owner
             );
@@ -800,22 +934,26 @@ impl State {
             let _ = self.pause(id, Some(&text));
             return Err(text);
         }
-        if let Some(store) = &self.checkpoints
-            && let Err(e) = store.save(&name, turn, &abs)
-        {
-            if !already_mine {
-                self.owners.release(&name, rel_path);
+        if let Some(store) = &self.checkpoints {
+            let base = match (&self.snapshots, &tree) {
+                (Some(s), Some(t)) => Base::Snapshot(s, t),
+                _ => Base::Disk,
+            };
+            if let Err(e) = store.save_from(&name, turn, &abs, base) {
+                if !already_mine {
+                    self.owners.release(&name, &key);
+                }
+                return Err(format!("checkpoint: {e}"));
             }
-            return Err(format!("checkpoint: {e}"));
         }
         Ok(abs)
     }
 
-    fn written(&mut self, id: AgentId, path: &std::path::Path) {
+    fn written(&mut self, id: AgentId, path: &std::path::Path, turn: u32) {
         let (Some(a), Some(store)) = (self.agents.get(&id), &self.checkpoints) else {
             return;
         };
-        if let Err(e) = store.record_written(&a.spec.name, a.usage.turns, path) {
+        if let Err(e) = store.record_written(&a.spec.name, turn, path) {
             self.notice(id, NoticeKind::Error, format!("checkpoint: {e}"));
         }
     }
@@ -902,7 +1040,14 @@ impl State {
             None
         };
         let stopping = a.stopping;
+        let turn = a.usage.turns;
         self.owners.release_agent(&name);
+        // Lo que el turno dejó en sus archivos pasa a ser "lo último escrito".
+        if let Some(store) = &self.checkpoints
+            && let Err(e) = store.seal(&name, turn)
+        {
+            self.notice(id, NoticeKind::Error, format!("checkpoint: {e}"));
+        }
         // Avisos antes de `TurnEnded` y del estado: quien sigue el turno deja
         // de escuchar en cuanto los ve.
         if !stopping {
@@ -973,15 +1118,25 @@ impl State {
         let a = self.agents.get_mut(&id).ok_or(OrchError::Unknown(id))?;
         match a.state {
             AgentState::Running | AgentState::Paused => {
-                let driver = a.driver.clone().ok_or(OrchError::State(a.state))?;
+                if a.driver.is_none() {
+                    return Err(OrchError::State(a.state));
+                }
                 self.thaw(id);
-                driver.cancel();
+                self.cancel_turn(id);
                 Ok(())
             }
             AgentState::Queued => {
                 a.pending.clear();
+                if let Some(h) = a.launch.take() {
+                    // Lanzándose con cupo: se aborta (el proceso muere con el
+                    // futuro) y el cupo queda libre ya, no al acabar el arranque.
+                    h.abort();
+                    a.launch_seq += 1;
+                    a.slot = false;
+                }
                 self.queue.retain(|q| *q != id);
                 self.set_state(id, AgentState::Idle);
+                self.pump();
                 Ok(())
             }
             s => Err(OrchError::State(s)),

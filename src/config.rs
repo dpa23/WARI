@@ -2,6 +2,7 @@
 //!
 //! ```json
 //! { "max_active": 2, "default_agent": "opencode", "permissions": "forward",
+//!   "snapshots": true,
 //!   "budget": { "max_turns": 20, "max_tokens": 500000, "max_seconds": 900 },
 //!   "agents": { "mio": { "command": "mi-agente", "args": ["--acp"] } } }
 //! ```
@@ -57,6 +58,9 @@ pub struct Config {
     pub max_active: usize,
     pub default_agent: Option<String>,
     pub permissions: Permissions,
+    /// Instantánea git del proyecto al empezar cada turno, para poder
+    /// revertir lo que los agentes escriben por su cuenta.
+    pub snapshots: bool,
     pub budget: BudgetConfig,
     pub agents: BTreeMap<String, AgentConfig>,
 }
@@ -67,6 +71,7 @@ impl Default for Config {
             max_active: 2,
             default_agent: None,
             permissions: Permissions::Forward,
+            snapshots: true,
             budget: BudgetConfig::default(),
             agents: BTreeMap::new(),
         }

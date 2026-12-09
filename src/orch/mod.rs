@@ -13,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-pub use actor::{Gate, Handle, Supervisor, SupervisorConfig};
+pub use actor::{Gate, Grant, Handle, Supervisor, SupervisorConfig};
 pub use budget::{Budget, Exceeded, Usage};
 pub use loop_detect::{LoopKind, LoopLimits};
 
@@ -70,12 +70,16 @@ pub enum TurnEnd {
 /// Control de un agente ya lanzado. Los métodos de señal no son asíncronos:
 /// el supervisor los llama sin esperar.
 pub trait Driver: Send + Sync + 'static {
-    /// Ejecuta un turno completo emitiendo eventos; vuelve cuando termina.
+    /// Envía un turno; el futuro emite eventos y vuelve cuando termina.
+    ///
+    /// El envío ocurre al llamar, no al primer `poll`: el supervisor llama
+    /// desde su tarea, así que una `cancel` posterior llega siempre detrás
+    /// del turno al que se refiere.
     fn prompt(
         &self,
         text: String,
         events: tokio::sync::mpsc::UnboundedSender<TurnEvent>,
-    ) -> BoxFuture<'_, TurnEnd>;
+    ) -> BoxFuture<'static, TurnEnd>;
     /// Congela al agente (SIGSTOP al grupo).
     fn pause(&self) -> Result<(), String>;
     fn resume(&self) -> Result<(), String>;

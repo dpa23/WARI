@@ -26,16 +26,18 @@ impl Driver for Fake {
         &self,
         _text: String,
         events: mpsc::UnboundedSender<TurnEvent>,
-    ) -> BoxFuture<'_, TurnEnd> {
+    ) -> BoxFuture<'static, TurnEnd> {
+        self.turns.fetch_add(1, Ordering::SeqCst);
+        *self.events.lock().unwrap() = Some(events.clone());
+        let script = self.script.clone();
+        let (release, cancelled) = (self.release.clone(), self.cancelled.clone());
         Box::pin(async move {
-            self.turns.fetch_add(1, Ordering::SeqCst);
-            *self.events.lock().unwrap() = Some(events.clone());
-            for e in &self.script {
-                let _ = events.send(e.clone());
+            for e in script {
+                let _ = events.send(e);
             }
             tokio::select! {
-                _ = self.release.notified() => TurnEnd::Completed,
-                _ = self.cancelled.notified() => TurnEnd::Cancelled,
+                _ = release.notified() => TurnEnd::Completed,
+                _ = cancelled.notified() => TurnEnd::Cancelled,
             }
         })
     }
@@ -174,6 +176,7 @@ fn sup_full(
             max_active,
             loops: LoopLimits::default(),
             root,
+            snapshots: true,
         },
         l.clone(),
     );
@@ -351,38 +354,45 @@ async fn un_segundo_turno_reutiliza_el_driver() {
 }
 
 #[tokio::test]
-async fn cancelar_mientras_se_lanza_no_lanza_dos_veces() {
+async fn cancelar_mientras_se_lanza_lo_aborta_y_un_turno_nuevo_relanza() {
     let hold = Arc::new(Notify::new());
     let (h, l) = sup_with(vec![], 2, Some(hold.clone()));
     let a = h.submit(spec("a"), "uno").await.unwrap();
-    // a se está lanzando con el cupo; cancelar lo deja en reposo.
+    // a se está lanzando con el cupo; cancelar aborta el lanzamiento.
     h.cancel(a).await.unwrap();
     assert_eq!(state_of(&h, a).await, AgentState::Idle);
-    // Un turno nuevo antes de que acabe el lanzamiento no lanza otra vez: lo
-    // arranca el lanzamiento en curso.
+    for _ in 0..200 {
+        if l.dropped.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(l.dropped.load(Ordering::SeqCst), 1, "lanzamiento abortado");
+    // Un turno nuevo lanza otra vez (y solo una).
     h.prompt(a, "dos").await.unwrap();
-    assert_eq!(
-        l.probes.lock().unwrap().len(),
-        1,
-        "un solo lanzamiento de a"
-    );
+    assert_eq!(l.probes.lock().unwrap().len(), 2);
     hold.notify_one();
     until(&h, a, AgentState::Running).await;
-    assert_eq!(l.probes.lock().unwrap().len(), 1);
-    assert_eq!(l.probes.lock().unwrap()[0].turns.load(Ordering::SeqCst), 1);
+    let turns: Vec<_> = l
+        .probes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.turns.load(Ordering::SeqCst))
+        .collect();
+    assert_eq!(turns, [0, 1]);
     h.shutdown().await;
 }
 
 #[tokio::test]
-async fn cancelar_el_lanzamiento_suelta_el_cupo_al_terminar() {
+async fn cancelar_el_lanzamiento_suelta_el_cupo_en_el_acto() {
     let hold = Arc::new(Notify::new());
     let (h, _l) = sup_with(vec![], 1, Some(hold.clone()));
     let a = h.submit(spec("a"), "uno").await.unwrap();
     let b = h.submit(spec("b"), "x").await.unwrap();
-    h.cancel(a).await.unwrap();
     assert_eq!(state_of(&h, b).await, AgentState::Queued);
-    hold.notify_one(); // termina el lanzamiento de a: sin turno, suelta el cupo
-    hold.notify_one(); // y el de b
+    h.cancel(a).await.unwrap();
+    hold.notify_one(); // solo queda el lanzamiento de b
     until(&h, b, AgentState::Running).await;
     assert_eq!(state_of(&h, a).await, AgentState::Idle);
     h.shutdown().await;
@@ -516,6 +526,7 @@ async fn el_aviso_llega_antes_del_estado_final() {
             max_active: 1,
             loops: LoopLimits::default(),
             root: None,
+            snapshots: true,
         },
         l,
     );
@@ -563,13 +574,14 @@ async fn la_puerta_de_escritura_solo_abre_dentro_del_proyecto_y_del_turno() {
     let a = h.submit(spec("a"), "x").await.unwrap();
     until(&h, a, AgentState::Running).await;
     let gate = l.gates.lock().unwrap()[0].clone();
-    assert_eq!(
-        gate.write(&dir.join("a.txt")).await.unwrap(),
-        dir.join("a.txt")
-    );
+    let g = gate.write(&dir.join("a.txt")).await.unwrap();
+    assert_eq!((g.path, g.turn), (dir.join("a.txt"), 1));
     // Relativa: del proyecto.
     assert_eq!(
-        gate.write(std::path::Path::new("b.txt")).await.unwrap(),
+        gate.write(std::path::Path::new("b.txt"))
+            .await
+            .unwrap()
+            .path,
         dir.join("b.txt")
     );
     for fuera in [
