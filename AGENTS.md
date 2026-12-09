@@ -1,32 +1,30 @@
 # AGENTS.md — WARI
 
-Editor de código TUI en Go con agentes múltiples (las CLIs oficiales `claude` y `agy` como subprocesos headless). Plan completo: `docs/PLAN.md`. Decisiones: `docs/decisions.md`. Estado: `docs/progress.md`.
+Orquestador de agentes ACP en Rust (`wari acp`), pensado para usarse desde Zed. Supervisa agentes hijos (`opencode acp`, `agy acp`, …): procesos, cupos, presupuestos, bucles, propiedad de archivos y pipelines con gates. Plan: `docs/PLAN-RUST.md`. Decisiones: `docs/decisions.md`. Estado: `docs/progress.md`. El Go anterior vive en el tag `v0-go-tui`.
 
 ## Reglas
-1. **Una fase a la vez.** No empieces la siguiente sin cumplir los criterios de aceptación de la actual y sin que el autor la haya visto.
+1. **Una fase a la vez** (R0…R7 del plan), cada una con su criterio de aceptación.
 2. **Pequeño y verificable.** Un cambio lógico por commit. Antes de entregar: `scripts/check.sh` en verde.
-3. **Tests primero en lo difícil:** buffer, undo/redo, snippets, parsers de eventos de CLIs, supervisor de procesos.
-4. **No inventes flags ni formatos de las CLIs.** Ejecuta `<cli> --help` y graba salidas reales en `testdata/<cli>/*.jsonl` (sanitizadas con `scripts/sanitize-fixture.sh`). Declara la versión mínima en el adaptador.
-5. **Dependencias mínimas:** bubbletea, bubbles, lipgloss, chroma, fsnotify, creack/pty. Cualquier otra requiere aprobación y una entrada en `docs/decisions.md`. Los tests usan solo el paquete `testing` de la biblioteca estándar: testify, goleak u otras requieren aprobación aunque un skill las sugiera.
-6. **Decisión abierta → detente y pregunta** (PLAN §10) con opciones concretas.
-7. **Procesos:** todo hijo en su propio grupo, terminable con sus descendientes (`internal/proc`). Nada se da por terminado si `scripts/orphans.sh` muestra huérfanos.
-8. **Nada destructivo sin confirmar:** no borres archivos del autor, no reescribas el historial de git, nada contra bases de datos reales. Push solo a pedido del autor.
-9. **Registro:** decisiones en `docs/decisions.md`, avance en `docs/progress.md`.
+3. **Tests primero en lo difícil:** procesos, supervisor, checkpoints, protocolo.
+4. **No inventes flags ni formatos de las CLIs ni del SDK.** Ejecuta `<cli> --help`, lee el código del SDK en `~/.cargo/registry`, y graba handshakes reales sanitizados en `testdata/acp/`.
+5. **Dependencias mínimas** (ver `Cargo.toml`). Otra requiere entrada en `docs/decisions.md`. Tests con `std`/`tokio` solamente.
+6. **Procesos:** todo hijo en su propio grupo, terminable con sus descendientes (`src/proc`). Nada se da por terminado si `scripts/orphans.sh` muestra huérfanos.
+7. **Nada destructivo sin confirmar.** Push solo a pedido del autor.
+8. **stdout es el canal ACP:** nunca imprimas nada más en él; los logs van a stderr.
 
 ## Arquitectura
-- `editor` y `agent` **no se importan entre sí**; se comunican vía `tui` y `orch` con mensajes. Un adaptador nunca conoce el editor.
-- Añadir un adaptador no debe tocar nada fuera de `internal/agent/<cli>`.
-- El código de plataforma va en archivos con build tags (`_unix.go`, `_windows.go`).
+- `orch` es un actor: posee el estado y se le habla por mensajes; sin `Arc<Mutex>` cruzando `.await`. No conoce ACP ni procesos (usa `Driver`/`Launcher`).
+- `acp_north` (hacia Zed) y `acp_south` (hacia hijos) se unen por `orch`.
+- Plataforma en `cfg(unix)`/`cfg(windows)`.
 
 ## Trabajo con varios agentes
-- **Propiedad por paquete:** cada tarea declara sus carpetas; edita solo esas. Los contratos (`internal/agent/agent.go`, eventos, interfaces de `orch` y `proc`), `go.mod`/`go.sum`, `AGENTS.md` y `docs/decisions.md` son del líder.
-- **Solo el líder hace commit.** Los demás agentes entregan con `go vet` y `go test ./internal/<pkg>/...` en verde.
-- Un solo `go test` a la vez en la máquina de desarrollo (2 núcleos).
+- Cada tarea declara sus carpetas; edita solo esas. Contratos (`orch/mod.rs`, `Cargo.toml`, `AGENTS.md`, `docs/decisions.md`) son del líder. Solo el líder hace commit.
+- Un solo `cargo` a la vez (2 núcleos, 5,6 GB).
 
 ## Comandos
 ```sh
-scripts/check.sh                 # gofmt, vet, staticcheck, test -race, vet cruzado linux/darwin/windows
-go test ./internal/<pkg>/...     # tests de un paquete
-scripts/orphans.sh <pgid>        # procesos vivos de un grupo
-scripts/sanitize-fixture.sh <archivo.jsonl>
+source ~/.cargo/env
+scripts/check.sh                 # fmt, clippy -D warnings, test
+cargo test <filtro>
+scripts/orphans.sh <pgid>
 ```

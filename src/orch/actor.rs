@@ -1,0 +1,780 @@
+//! El actor supervisor. Una sola tarea posee `State`; todo lo demás habla con
+//! ella por `mpsc` (+ `oneshot` para respuestas) y escucha por `broadcast`.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::time::Instant;
+
+use super::budget::{Budget, Usage};
+use super::loop_detect::{LoopDetector, LoopKind, LoopLimits};
+use super::{
+    AgentId, AgentSpec, AgentState, Driver, Launcher, NoticeKind, OrchError, Snapshot, TurnEnd,
+    TurnEvent, Update,
+};
+use crate::workspace::checkpoint::CheckpointStore;
+use crate::workspace::owner::OwnerTable;
+
+#[derive(Debug, Clone)]
+pub struct SupervisorConfig {
+    /// Agentes con turno corriendo (o pausado) a la vez.
+    pub max_active: usize,
+    pub loops: LoopLimits,
+    /// Raíz del proyecto: activa propiedad por ruta relativa y checkpoints.
+    pub root: Option<std::path::PathBuf>,
+}
+
+impl Default for SupervisorConfig {
+    fn default() -> Self {
+        Self {
+            max_active: 2,
+            loops: LoopLimits::default(),
+            root: None,
+        }
+    }
+}
+
+type Reply<T> = oneshot::Sender<Result<T, OrchError>>;
+
+enum Cmd {
+    Submit {
+        spec: AgentSpec,
+        prompt: String,
+        reply: Reply<AgentId>,
+    },
+    Prompt {
+        id: AgentId,
+        text: String,
+        reply: Reply<()>,
+    },
+    Pause {
+        id: AgentId,
+        reply: Reply<()>,
+    },
+    Resume {
+        id: AgentId,
+        reply: Reply<()>,
+    },
+    Cancel {
+        id: AgentId,
+        reply: Reply<()>,
+    },
+    Stop {
+        id: AgentId,
+        reply: Reply<()>,
+    },
+    Status {
+        reply: oneshot::Sender<Vec<Snapshot>>,
+    },
+    GateWrite {
+        id: AgentId,
+        path: std::path::PathBuf,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+    // Internos (los envían las tareas de turno y de lanzamiento).
+    Launched {
+        id: AgentId,
+        result: Result<Arc<dyn Driver>, String>,
+    },
+    Event {
+        id: AgentId,
+        seq: u64,
+        event: TurnEvent,
+    },
+    TurnDone {
+        id: AgentId,
+        seq: u64,
+        end: TurnEnd,
+    },
+    TimeCheck {
+        id: AgentId,
+        seq: u64,
+    },
+}
+
+/// Asa clonable hacia el supervisor.
+#[derive(Clone)]
+pub struct Handle {
+    tx: mpsc::UnboundedSender<Cmd>,
+    updates: broadcast::Sender<Update>,
+}
+
+impl Handle {
+    async fn call<T>(&self, mk: impl FnOnce(Reply<T>) -> Cmd) -> Result<T, OrchError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(mk(reply)).map_err(|_| OrchError::Closed)?;
+        rx.await.map_err(|_| OrchError::Closed)?
+    }
+
+    /// Registra un agente y encola su primer turno.
+    pub async fn submit(
+        &self,
+        spec: AgentSpec,
+        prompt: impl Into<String>,
+    ) -> Result<AgentId, OrchError> {
+        let prompt = prompt.into();
+        self.call(|reply| Cmd::Submit {
+            spec,
+            prompt,
+            reply,
+        })
+        .await
+    }
+    /// Otro turno para un agente en reposo.
+    pub async fn prompt(&self, id: AgentId, text: impl Into<String>) -> Result<(), OrchError> {
+        let text = text.into();
+        self.call(|reply| Cmd::Prompt { id, text, reply }).await
+    }
+    pub async fn pause(&self, id: AgentId) -> Result<(), OrchError> {
+        self.call(|reply| Cmd::Pause { id, reply }).await
+    }
+    pub async fn resume(&self, id: AgentId) -> Result<(), OrchError> {
+        self.call(|reply| Cmd::Resume { id, reply }).await
+    }
+    /// Cancela el turno en curso; el agente queda en reposo.
+    pub async fn cancel(&self, id: AgentId) -> Result<(), OrchError> {
+        self.call(|reply| Cmd::Cancel { id, reply }).await
+    }
+    /// Termina al agente y su árbol de procesos.
+    pub async fn stop(&self, id: AgentId) -> Result<(), OrchError> {
+        self.call(|reply| Cmd::Stop { id, reply }).await
+    }
+    pub async fn status(&self) -> Result<Vec<Snapshot>, OrchError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Status { reply })
+            .map_err(|_| OrchError::Closed)?;
+        rx.await.map_err(|_| OrchError::Closed)
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<Update> {
+        self.updates.subscribe()
+    }
+    /// Cierra: mata a todos los agentes y espera a que terminen.
+    pub async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Cmd::Shutdown { reply }).is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
+struct Agent {
+    spec: AgentSpec,
+    state: AgentState,
+    driver: Option<Arc<dyn Driver>>,
+    usage: Usage,
+    detector: LoopDetector,
+    /// Turnos esperando (el primero es el que se lanzará con el cupo).
+    pending: VecDeque<String>,
+    /// Número de turno en curso; descarta eventos de turnos viejos.
+    seq: u64,
+    /// Instante desde el que corre el turno (None si pausado o sin turno).
+    running_since: Option<Instant>,
+    /// Tiene cupo (Running o Paused) o está lanzándose con cupo.
+    slot: bool,
+    note: Option<String>,
+    stopping: bool,
+}
+
+/// Puerta de escritura de un agente: el broker de `acp_south` la consulta
+/// antes de cada `fs/write_text_file`.
+#[derive(Clone)]
+pub struct Gate {
+    id: AgentId,
+    tx: mpsc::UnboundedSender<Cmd>,
+}
+
+impl Gate {
+    /// Reclama el archivo y guarda su checkpoint. `Err` es el motivo de la
+    /// negativa (choque con otro agente, archivo fuera del proyecto, …).
+    pub async fn write(&self, path: &std::path::Path) -> Result<(), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::GateWrite {
+                id: self.id,
+                path: path.to_path_buf(),
+                reply,
+            })
+            .map_err(|_| "el supervisor está cerrado".to_string())?;
+        rx.await
+            .map_err(|_| "el supervisor está cerrado".to_string())?
+    }
+}
+
+pub struct Supervisor;
+
+impl Supervisor {
+    /// Arranca el actor. `launcher` crea los drivers de los agentes.
+    pub fn spawn(config: SupervisorConfig, launcher: Arc<dyn Launcher>) -> Handle {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (updates, _) = broadcast::channel(1024);
+        let handle = Handle {
+            tx: tx.clone(),
+            updates: updates.clone(),
+        };
+        let state = State {
+            config: config.clone(),
+            launcher,
+            tx,
+            updates,
+            agents: HashMap::new(),
+            queue: VecDeque::new(),
+            next_id: 1,
+            owners: config
+                .root
+                .as_deref()
+                .map_or_else(OwnerTable::new, OwnerTable::with_root),
+            checkpoints: config.root.as_deref().map(CheckpointStore::new),
+            closing: false,
+        };
+        tokio::spawn(state.run(rx));
+        handle
+    }
+}
+
+struct State {
+    config: SupervisorConfig,
+    launcher: Arc<dyn Launcher>,
+    tx: mpsc::UnboundedSender<Cmd>,
+    updates: broadcast::Sender<Update>,
+    agents: HashMap<AgentId, Agent>,
+    /// Agentes con un turno por arrancar, en orden de llegada.
+    queue: VecDeque<AgentId>,
+    next_id: u32,
+    owners: OwnerTable,
+    checkpoints: Option<CheckpointStore>,
+    closing: bool,
+}
+
+impl State {
+    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Cmd>) {
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                Cmd::Shutdown { reply } => {
+                    self.shutdown_all().await;
+                    let _ = reply.send(());
+                    return;
+                }
+                other => self.handle(other),
+            }
+        }
+        // Todas las asas se soltaron: no dejar procesos.
+        self.shutdown_all().await;
+    }
+
+    fn emit(&self, u: Update) {
+        let _ = self.updates.send(u);
+    }
+
+    fn set_state(&mut self, id: AgentId, state: AgentState) {
+        if let Some(a) = self.agents.get_mut(&id)
+            && a.state != state
+        {
+            a.state = state;
+            self.emit(Update::State { id, state });
+        }
+    }
+
+    fn notice(&self, id: AgentId, kind: NoticeKind, text: String) {
+        self.emit(Update::Notice { id, kind, text });
+    }
+
+    fn active_slots(&self) -> usize {
+        self.agents.values().filter(|a| a.slot).count()
+    }
+
+    fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Submit {
+                spec,
+                prompt,
+                reply,
+            } => {
+                let _ = reply.send(self.submit(spec, prompt));
+            }
+            Cmd::Prompt { id, text, reply } => {
+                let _ = reply.send(self.prompt(id, text));
+            }
+            Cmd::Pause { id, reply } => {
+                let _ = reply.send(self.pause(id, None));
+            }
+            Cmd::Resume { id, reply } => {
+                let _ = reply.send(self.resume(id));
+            }
+            Cmd::Cancel { id, reply } => {
+                let _ = reply.send(self.cancel(id));
+            }
+            Cmd::Stop { id, reply } => {
+                let _ = reply.send(self.stop(id));
+            }
+            Cmd::Status { reply } => {
+                let mut v: Vec<_> = self
+                    .agents
+                    .iter()
+                    .map(|(id, a)| self.snapshot(*id, a))
+                    .collect();
+                v.sort_by_key(|s| s.id);
+                let _ = reply.send(v);
+            }
+            Cmd::Launched { id, result } => self.launched(id, result),
+            Cmd::Event { id, seq, event } => self.event(id, seq, event),
+            Cmd::TurnDone { id, seq, end } => self.turn_done(id, seq, end),
+            Cmd::TimeCheck { id, seq } => self.time_check(id, seq),
+            Cmd::GateWrite { id, path, reply } => {
+                let _ = reply.send(self.gate_write(id, &path));
+            }
+            Cmd::Shutdown { .. } => unreachable!("se atiende en run"),
+        }
+    }
+
+    fn snapshot(&self, id: AgentId, a: &Agent) -> Snapshot {
+        let mut usage = a.usage;
+        if let Some(since) = a.running_since {
+            usage.active += since.elapsed();
+        }
+        Snapshot {
+            id,
+            name: a.spec.name.clone(),
+            state: a.state,
+            usage,
+            budget: a.spec.budget,
+            note: a.note.clone(),
+        }
+    }
+
+    fn submit(&mut self, spec: AgentSpec, prompt: String) -> Result<AgentId, OrchError> {
+        if self.closing {
+            return Err(OrchError::Closed);
+        }
+        let id = AgentId(self.next_id);
+        self.next_id += 1;
+        let agent = Agent {
+            detector: LoopDetector::new(self.config.loops),
+            spec,
+            state: AgentState::Queued,
+            driver: None,
+            usage: Usage::default(),
+            pending: VecDeque::from([prompt]),
+            seq: 0,
+            running_since: None,
+            slot: false,
+            note: None,
+            stopping: false,
+        };
+        self.agents.insert(id, agent);
+        self.emit(Update::State {
+            id,
+            state: AgentState::Queued,
+        });
+        self.queue.push_back(id);
+        self.pump();
+        Ok(id)
+    }
+
+    fn prompt(&mut self, id: AgentId, text: String) -> Result<(), OrchError> {
+        let a = self.agents.get_mut(&id).ok_or(OrchError::Unknown(id))?;
+        match a.state {
+            AgentState::Idle => {
+                if let Some(e) = a.usage.exceeded(&a.spec.budget) {
+                    return Err(OrchError::Budget(e));
+                }
+                a.pending.push_back(text);
+                a.state = AgentState::Queued;
+                self.emit(Update::State {
+                    id,
+                    state: AgentState::Queued,
+                });
+                self.queue.push_back(id);
+                self.pump();
+                Ok(())
+            }
+            s => Err(OrchError::State(s)),
+        }
+    }
+
+    /// Reparte cupos: arranca turnos mientras haya sitio.
+    fn pump(&mut self) {
+        while self.active_slots() < self.config.max_active {
+            let Some(id) = self.queue.pop_front() else {
+                break;
+            };
+            let Some(a) = self.agents.get_mut(&id) else {
+                continue;
+            };
+            if a.state != AgentState::Queued || a.pending.is_empty() {
+                continue;
+            }
+            if let Some(e) = a.usage.exceeded(&a.spec.budget) {
+                a.pending.clear();
+                a.note = Some(format!("presupuesto agotado: {e}"));
+                let text = format!(
+                    "{} no puede seguir: presupuesto de {e} agotado",
+                    a.spec.name
+                );
+                self.set_state(id, AgentState::Idle);
+                self.notice(id, NoticeKind::Budget, text);
+                continue;
+            }
+            a.slot = true;
+            match a.driver.clone() {
+                Some(d) => self.start_turn(id, d),
+                None => {
+                    let fut = self.launcher.launch(
+                        id,
+                        &a.spec,
+                        Gate {
+                            id,
+                            tx: self.tx.clone(),
+                        },
+                    );
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let result = fut.await;
+                        let _ = tx.send(Cmd::Launched { id, result });
+                    });
+                }
+            }
+        }
+    }
+
+    fn launched(&mut self, id: AgentId, result: Result<Arc<dyn Driver>, String>) {
+        let Some(a) = self.agents.get_mut(&id) else {
+            if let Ok(d) = result {
+                tokio::spawn(async move { d.shutdown().await });
+            }
+            return;
+        };
+        if a.stopping || self.closing {
+            if let Ok(d) = result {
+                tokio::spawn(async move { d.shutdown().await });
+            }
+            return;
+        }
+        match result {
+            Ok(d) => {
+                a.driver = Some(d.clone());
+                self.start_turn(id, d);
+            }
+            Err(e) => {
+                a.slot = false;
+                a.pending.clear();
+                a.note = Some(e.clone());
+                self.set_state(id, AgentState::Failed);
+                self.notice(id, NoticeKind::Error, format!("no se pudo lanzar: {e}"));
+                self.pump();
+            }
+        }
+    }
+
+    fn start_turn(&mut self, id: AgentId, driver: Arc<dyn Driver>) {
+        let a = self.agents.get_mut(&id).expect("agente existente");
+        let Some(text) = a.pending.pop_front() else {
+            a.slot = false;
+            return;
+        };
+        a.seq += 1;
+        a.usage.turns += 1;
+        a.running_since = Some(Instant::now());
+        let seq = a.seq;
+        let left = a.usage.time_left(&a.spec.budget);
+        self.set_state(id, AgentState::Running);
+        self.spawn_turn(id, seq, driver, text);
+        if let Some(left) = left {
+            self.arm_timer(id, seq, left);
+        }
+    }
+
+    fn spawn_turn(&self, id: AgentId, seq: u64, driver: Arc<dyn Driver>, text: String) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let fwd_tx = tx.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(event) = ev_rx.recv().await {
+                    if fwd_tx.send(Cmd::Event { id, seq, event }).is_err() {
+                        break;
+                    }
+                }
+            });
+            let end = driver.prompt(text, ev_tx).await;
+            let _ = fwd.await; // vaciar los eventos antes de avisar del fin
+            let _ = tx.send(Cmd::TurnDone { id, seq, end });
+        });
+    }
+
+    fn arm_timer(&self, id: AgentId, seq: u64, left: Duration) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(left).await;
+            let _ = tx.send(Cmd::TimeCheck { id, seq });
+        });
+    }
+
+    fn time_check(&mut self, id: AgentId, seq: u64) {
+        let Some(a) = self.agents.get_mut(&id) else {
+            return;
+        };
+        if a.seq != seq || a.state != AgentState::Running {
+            // En pausa el tiempo no corre; al reanudar se rearma el plazo.
+            return;
+        }
+        let mut usage = a.usage;
+        if let Some(since) = a.running_since {
+            usage.active += since.elapsed();
+        }
+        if let Some(e) = usage.exceeded(&a.spec.budget) {
+            self.exceed(id, e);
+        }
+    }
+
+    fn exceed(&mut self, id: AgentId, e: super::Exceeded) {
+        let Some(a) = self.agents.get_mut(&id) else {
+            return;
+        };
+        a.note = Some(format!("presupuesto agotado: {e}"));
+        let text = format!(
+            "{} agotó su presupuesto de {e}; turno cancelado",
+            a.spec.name
+        );
+        if let Some(d) = &a.driver {
+            d.cancel();
+        }
+        self.notice(id, NoticeKind::Budget, text);
+    }
+
+    fn event(&mut self, id: AgentId, seq: u64, event: TurnEvent) {
+        let Some(a) = self.agents.get_mut(&id) else {
+            return;
+        };
+        if a.seq != seq {
+            return;
+        }
+        let mut pause_reason: Option<(NoticeKind, String)> = None;
+        let mut over = None;
+        match &event {
+            TurnEvent::Tokens(n) => {
+                a.usage.tokens += n;
+                let mut u = a.usage;
+                if let Some(since) = a.running_since {
+                    u.active += since.elapsed();
+                }
+                over = u.exceeded(&Budget {
+                    max_turns: None,
+                    ..a.spec.budget
+                });
+            }
+            TurnEvent::ToolCall { name, input } => {
+                if let Some(LoopKind::Tool { tool, count }) = a.detector.note_tool_call(name, input)
+                {
+                    pause_reason = Some((
+                        NoticeKind::Loop,
+                        format!(
+                            "bucle: {} llamó a {tool} con los mismos argumentos {count} veces seguidas; pausado",
+                            a.spec.name
+                        ),
+                    ));
+                }
+            }
+            TurnEvent::Edit { path } => {
+                a.detector.note_edit();
+                let name = a.spec.name.clone();
+                match self.owners.claim(&name, path) {
+                    Ok(()) => {}
+                    Err(c) => {
+                        pause_reason = Some((
+                            NoticeKind::Conflict,
+                            format!(
+                                "choque: {name} quiere editar {} pero es de {}; pausado",
+                                c.path.display(),
+                                c.owner
+                            ),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.emit(Update::Event { id, event });
+        if let Some(e) = over {
+            self.exceed(id, e);
+        }
+        if let Some((kind, text)) = pause_reason {
+            self.notice(id, kind, text.clone());
+            let _ = self.pause(id, Some(&text));
+        }
+    }
+
+    /// Antes de que un agente escriba: propiedad y copia previa.
+    fn gate_write(&mut self, id: AgentId, path: &std::path::Path) -> Result<(), String> {
+        let Some(a) = self.agents.get_mut(&id) else {
+            return Err("agente desconocido".into());
+        };
+        let name = a.spec.name.clone();
+        let turn = a.usage.turns;
+        a.detector.note_edit();
+        if let Err(c) = self.owners.claim(&name, path) {
+            let text = format!(
+                "choque: {name} quiere editar {} pero es de {}",
+                c.path.display(),
+                c.owner
+            );
+            self.notice(id, NoticeKind::Conflict, text.clone());
+            let _ = self.pause(id, Some(&text));
+            return Err(text);
+        }
+        if let Some(store) = &self.checkpoints {
+            store
+                .save(&name, turn, path)
+                .map_err(|e| format!("checkpoint: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn turn_done(&mut self, id: AgentId, seq: u64, end: TurnEnd) {
+        let Some(a) = self.agents.get_mut(&id) else {
+            return;
+        };
+        if a.seq != seq {
+            return;
+        }
+        if let Some(since) = a.running_since.take() {
+            a.usage.active += since.elapsed();
+        }
+        a.slot = false;
+        let name = a.spec.name.clone();
+        let can_edit = a.spec.can_edit;
+        let looped = if matches!(end, TurnEnd::Completed) {
+            a.detector.note_turn_end(can_edit)
+        } else {
+            None
+        };
+        let stopping = a.stopping;
+        self.owners.release_agent(&name);
+        self.emit(Update::TurnEnded {
+            id,
+            end: end.clone(),
+        });
+        if !stopping {
+            let state = if matches!(end, TurnEnd::Failed(_)) {
+                AgentState::Failed
+            } else {
+                AgentState::Idle
+            };
+            if let TurnEnd::Failed(e) = &end {
+                if let Some(a) = self.agents.get_mut(&id) {
+                    a.note = Some(e.clone());
+                }
+                self.notice(id, NoticeKind::Error, format!("{name}: {e}"));
+            }
+            self.set_state(id, state);
+            if let Some(LoopKind::Turns { count }) = looped {
+                self.notice(
+                    id,
+                    NoticeKind::Loop,
+                    format!(
+                        "bucle: {name} hizo {count} turnos seguidos sin cambiar ningún archivo"
+                    ),
+                );
+            }
+        }
+        self.pump();
+    }
+
+    fn pause(&mut self, id: AgentId, why: Option<&str>) -> Result<(), OrchError> {
+        let a = self.agents.get_mut(&id).ok_or(OrchError::Unknown(id))?;
+        if a.state != AgentState::Running {
+            return Err(OrchError::State(a.state));
+        }
+        let driver = a.driver.clone().ok_or(OrchError::State(a.state))?;
+        driver.pause().map_err(OrchError::Launch)?;
+        if let Some(since) = a.running_since.take() {
+            a.usage.active += since.elapsed();
+        }
+        a.note = why.map(str::to_string);
+        self.set_state(id, AgentState::Paused);
+        Ok(())
+    }
+
+    fn resume(&mut self, id: AgentId) -> Result<(), OrchError> {
+        let a = self.agents.get_mut(&id).ok_or(OrchError::Unknown(id))?;
+        if a.state != AgentState::Paused {
+            return Err(OrchError::State(a.state));
+        }
+        let driver = a.driver.clone().ok_or(OrchError::State(a.state))?;
+        driver.resume().map_err(OrchError::Launch)?;
+        a.running_since = Some(Instant::now());
+        a.note = None;
+        let (seq, left) = (a.seq, a.usage.time_left(&a.spec.budget));
+        self.set_state(id, AgentState::Running);
+        if let Some(left) = left {
+            self.arm_timer(id, seq, left);
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, id: AgentId) -> Result<(), OrchError> {
+        let a = self.agents.get_mut(&id).ok_or(OrchError::Unknown(id))?;
+        match a.state {
+            AgentState::Running | AgentState::Paused => {
+                let driver = a.driver.clone().ok_or(OrchError::State(a.state))?;
+                if a.state == AgentState::Paused {
+                    let _ = driver.resume();
+                    a.running_since = Some(Instant::now());
+                    a.state = AgentState::Running;
+                }
+                driver.cancel();
+                Ok(())
+            }
+            AgentState::Queued => {
+                a.pending.clear();
+                self.queue.retain(|q| *q != id);
+                self.set_state(id, AgentState::Idle);
+                Ok(())
+            }
+            s => Err(OrchError::State(s)),
+        }
+    }
+
+    fn stop(&mut self, id: AgentId) -> Result<(), OrchError> {
+        let a = self.agents.get_mut(&id).ok_or(OrchError::Unknown(id))?;
+        if a.state == AgentState::Stopped {
+            return Ok(());
+        }
+        a.stopping = true;
+        a.pending.clear();
+        a.slot = false;
+        a.running_since = None;
+        let name = a.spec.name.clone();
+        let driver = a.driver.take();
+        self.queue.retain(|q| *q != id);
+        self.owners.release_agent(&name);
+        self.set_state(id, AgentState::Stopped);
+        if let Some(d) = driver {
+            // Un agente pausado no atiende SIGTERM hasta SIGCONT: lo cubre el driver.
+            tokio::spawn(async move { d.shutdown().await });
+        }
+        self.pump();
+        Ok(())
+    }
+
+    async fn shutdown_all(&mut self) {
+        self.closing = true;
+        self.queue.clear();
+        let mut drivers = Vec::new();
+        for a in self.agents.values_mut() {
+            a.stopping = true;
+            a.state = AgentState::Stopped;
+            if let Some(d) = a.driver.take() {
+                drivers.push(d);
+            }
+        }
+        for d in drivers {
+            d.shutdown().await;
+        }
+    }
+}

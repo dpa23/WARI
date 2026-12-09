@@ -1,0 +1,50 @@
+//! Espacio de trabajo compartido: propiedad de archivos entre agentes,
+//! checkpoints reversibles y detección de cambios en disco.
+//!
+//! Todo es un valor simple que posee un actor (sin `Arc`/`Mutex`); las
+//! operaciones de disco son síncronas (usa `spawn_blocking` si hace falta).
+
+pub mod checkpoint;
+pub mod owner;
+pub mod watcher;
+
+/// Operaciones de archivo reutilizables.
+pub mod fs_ops {
+    pub use super::checkpoint::write_atomic;
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Carpeta temporal única que se borra al soltarla.
+    pub struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir()
+                .join(format!("wari-ws-{tag}-{}-{nanos}-{n}", std::process::id()));
+            std::fs::create_dir_all(&p).expect("crear carpeta temporal");
+            // Rutas canónicas: evita falsas diferencias por symlinks del sistema.
+            Self(p.canonicalize().expect("canonicalizar"))
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}

@@ -40,3 +40,6 @@ testdata/**/.gradle/
 *.swp
 *~
 .DS_Store
+
+# Rust
+/target/
