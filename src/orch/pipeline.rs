@@ -1,1 +1,201 @@
-pub struct Pipeline;
+//! Pipelines: pasos encadenados entre agentes, con gates de aprobación.
+//! Formato (`.wari/pipeline.json` o `.wari/pipelines/<nombre>.json`):
+//!
+//! ```json
+//! { "name": "feature",
+//!   "steps": [
+//!     { "name": "plan", "agent": "agy", "prompt": "Planea: {{input}}", "mode": "semi" },
+//!     { "name": "impl", "agent": "opencode", "prompt": "Implementa:\n{{prev}}",
+//!       "mode": "auto", "budget": { "max_turns": 3, "max_seconds": 600 } },
+//!     { "name": "review", "agent": "agy", "prompt": "Revisa los cambios", "require": "LISTO" } ] }
+//! ```
+//!
+//! - `{{prev}}` es el texto del paso anterior; `{{input}}`, lo que el usuario
+//!   escribió tras `/wari pipeline`.
+//! - `manual` (por omisión) y `semi`: al terminar el paso, si hay otro, se pide
+//!   aprobación (gate). `auto`: sigue sin gate y exige presupuesto.
+//! - `require`: el texto del paso debe contenerlo para pasar.
+//!
+//! Este módulo solo describe y valida; la ejecución vive en `acp_north`,
+//! que es quien puede preguntar al usuario.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use serde::Deserialize;
+
+use crate::config::BudgetConfig;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Manual,
+    Semi,
+    Auto,
+}
+
+impl Mode {
+    /// ¿Hay gate al terminar este paso (si no es el último)?
+    pub fn gated(self) -> bool {
+        self != Mode::Auto
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    pub name: String,
+    pub agent: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default)]
+    pub budget: Option<BudgetConfig>,
+    #[serde(default)]
+    pub require: Option<String>,
+}
+
+impl Step {
+    /// Prompt con `{{prev}}` y `{{input}}` sustituidos.
+    pub fn render(&self, prev: &str, input: &str) -> String {
+        self.prompt
+            .replace("{{prev}}", prev)
+            .replace("{{input}}", input)
+    }
+
+    /// ¿El resultado del paso cumple su condición?
+    pub fn passes(&self, text: &str) -> bool {
+        self.require.as_deref().is_none_or(|r| text.contains(r))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pipeline {
+    pub name: String,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    #[error("{0}: {1}")]
+    Read(String, std::io::Error),
+    #[error("{0}: {1}")]
+    Parse(String, serde_json::Error),
+    #[error("pipeline inválido: {0}")]
+    Invalid(String),
+}
+
+impl Pipeline {
+    pub fn parse(json: &str, origin: &str) -> Result<Self, PipelineError> {
+        let p: Pipeline =
+            serde_json::from_str(json).map_err(|e| PipelineError::Parse(origin.into(), e))?;
+        p.validate()?;
+        Ok(p)
+    }
+
+    /// Carga `.wari/pipeline.json` (sin nombre) o `.wari/pipelines/<nombre>.json`.
+    pub fn load(root: &Path, name: Option<&str>) -> Result<Self, PipelineError> {
+        let path = match name {
+            None => root.join(".wari/pipeline.json"),
+            Some(n) => {
+                if n.is_empty()
+                    || !n
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+                    || n.starts_with('.')
+                {
+                    return Err(PipelineError::Invalid(format!(
+                        "nombre de pipeline no válido: {n}"
+                    )));
+                }
+                root.join(".wari/pipelines").join(format!("{n}.json"))
+            }
+        };
+        let shown = path.display().to_string();
+        let s =
+            std::fs::read_to_string(&path).map_err(|e| PipelineError::Read(shown.clone(), e))?;
+        Self::parse(&s, &shown)
+    }
+
+    pub fn validate(&self) -> Result<(), PipelineError> {
+        let bad = |m: String| Err(PipelineError::Invalid(m));
+        if self.steps.is_empty() {
+            return bad("no tiene pasos".into());
+        }
+        let mut names = HashSet::new();
+        for s in &self.steps {
+            if s.name.trim().is_empty() {
+                return bad("un paso no tiene nombre".into());
+            }
+            if !names.insert(s.name.as_str()) {
+                return bad(format!("paso repetido: {}", s.name));
+            }
+            if s.agent.trim().is_empty() || s.prompt.trim().is_empty() {
+                return bad(format!("{}: faltan agent o prompt", s.name));
+            }
+            if s.mode == Mode::Auto {
+                let b = s
+                    .budget
+                    .as_ref()
+                    .map(BudgetConfig::budget)
+                    .unwrap_or_default();
+                if b.max_turns.is_none() && b.max_tokens.is_none() && b.max_active.is_none() {
+                    return bad(format!("{}: un paso auto necesita presupuesto", s.name));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OK: &str = r#"{"name":"f","steps":[
+        {"name":"plan","agent":"agy","prompt":"Planea {{input}}","mode":"semi"},
+        {"name":"impl","agent":"opencode","prompt":"Hazlo:\n{{prev}}","mode":"auto","budget":{"max_turns":2}},
+        {"name":"rev","agent":"agy","prompt":"Revisa","require":"LISTO"}]}"#;
+
+    #[test]
+    fn parsea_y_sustituye() {
+        let p = Pipeline::parse(OK, "x").unwrap();
+        assert_eq!(p.steps.len(), 3);
+        assert_eq!(p.steps[0].mode, Mode::Semi);
+        assert_eq!(p.steps[2].mode, Mode::Manual);
+        assert_eq!(p.steps[0].render("", "un login"), "Planea un login");
+        assert_eq!(p.steps[1].render("paso 1", ""), "Hazlo:\npaso 1");
+        assert!(p.steps[2].passes("todo LISTO"));
+        assert!(!p.steps[2].passes("falta"));
+        assert!(p.steps[0].passes("lo que sea"));
+        assert!(p.steps[0].mode.gated() && !p.steps[1].mode.gated());
+    }
+
+    #[test]
+    fn rechaza_lo_invalido() {
+        let cases = [
+            r#"{"name":"f","steps":[]}"#,
+            r#"{"name":"f","steps":[{"name":"a","agent":"x","prompt":"p"},{"name":"a","agent":"x","prompt":"p"}]}"#,
+            r#"{"name":"f","steps":[{"name":"a","agent":"x","prompt":"p","mode":"auto"}]}"#,
+            r#"{"name":"f","steps":[{"name":"a","agent":"","prompt":"p"}]}"#,
+            r#"{"name":"f","steps":[{"name":"a","agent":"x","prompt":"p","otro":1}]}"#,
+            r#"{"name":"f","steps":[{"name":"a","agent":"x","prompt":"p","mode":"turbo"}]}"#,
+        ];
+        for c in cases {
+            assert!(Pipeline::parse(c, "x").is_err(), "{c}");
+        }
+    }
+
+    #[test]
+    fn nombres_de_archivo_seguros() {
+        let d = std::env::temp_dir();
+        for n in ["../x", "a/b", "", ".oculto"] {
+            assert!(
+                matches!(Pipeline::load(&d, Some(n)), Err(PipelineError::Invalid(_))),
+                "{n}"
+            );
+        }
+    }
+}

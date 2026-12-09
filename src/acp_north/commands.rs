@@ -13,6 +13,17 @@ pub enum Command {
     Pause(u32),
     Resume(u32),
     Stop(u32),
+    Diff(u32, Option<u32>),
+    Revert {
+        agent: u32,
+        turn: Option<u32>,
+        force: bool,
+    },
+    /// `/wari pipeline [@nombre] entrada`
+    Pipeline {
+        name: Option<String>,
+        input: String,
+    },
     /// Texto para un agente; `agent` vacío significa el último de la sesión.
     Route {
         agent: Option<String>,
@@ -22,9 +33,34 @@ pub enum Command {
     Invalid(String),
 }
 
+impl Command {
+    /// Ocupa la sesión mientras un agente trabaja (`@agente` o pipeline); los
+    /// demás comandos responden al momento.
+    pub fn is_turn(&self) -> bool {
+        matches!(self, Command::Route { .. } | Command::Pipeline { .. })
+    }
+}
+
 pub fn parse(input: &str) -> Command {
     let s = input.trim();
     if let Some(rest) = strip_word(s, "/wari") {
+        let rest = rest.trim();
+        if let Some(args) = strip_word(rest, "pipeline") {
+            let args = args.trim();
+            return match args.strip_prefix('@') {
+                Some(named) => {
+                    let (n, input) = named.split_once(char::is_whitespace).unwrap_or((named, ""));
+                    Command::Pipeline {
+                        name: Some(n.to_string()),
+                        input: input.trim().to_string(),
+                    }
+                }
+                None => Command::Pipeline {
+                    name: None,
+                    input: args.to_string(),
+                },
+            };
+        }
         let mut it = rest.split_whitespace();
         let verb = it.next().unwrap_or("help");
         let num = |it: &mut std::str::SplitWhitespace<'_>| -> Result<u32, String> {
@@ -42,6 +78,28 @@ pub fn parse(input: &str) -> Command {
             "pause" | "pausa" => num(&mut it).map_or_else(Command::Invalid, Command::Pause),
             "resume" | "reanuda" => num(&mut it).map_or_else(Command::Invalid, Command::Resume),
             "stop" | "para" => num(&mut it).map_or_else(Command::Invalid, Command::Stop),
+            "diff" | "cambios" => match num(&mut it) {
+                Ok(n) => match opt_num(it.next()) {
+                    Ok(t) => Command::Diff(n, t),
+                    Err(e) => Command::Invalid(e),
+                },
+                Err(e) => Command::Invalid(e),
+            },
+            "revert" | "revierte" => match num(&mut it) {
+                Ok(n) => {
+                    let rest: Vec<&str> = it.collect();
+                    let force = rest.contains(&"--force");
+                    match opt_num(rest.iter().copied().find(|w| *w != "--force")) {
+                        Ok(turn) => Command::Revert {
+                            agent: n,
+                            turn,
+                            force,
+                        },
+                        Err(e) => Command::Invalid(e),
+                    }
+                }
+                Err(e) => Command::Invalid(e),
+            },
             other => Command::Invalid(format!("/wari {other}: no existe; prueba /wari help")),
         };
     }
@@ -61,6 +119,14 @@ pub fn parse(input: &str) -> Command {
     }
 }
 
+fn opt_num(w: Option<&str>) -> Result<Option<u32>, String> {
+    w.map(|w| {
+        w.parse()
+            .map_err(|_| format!("«{w}» no es un número de turno"))
+    })
+    .transpose()
+}
+
 fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
     let rest = s.strip_prefix(word)?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
@@ -70,6 +136,9 @@ pub const HELP: &str = "WARI orquesta agentes ACP.\n\
 • `@agente texto`: habla con un agente (opencode, agy, claude, codex); sin `@` va al último.\n\
 • `/wari status`: estado, consumo y presupuesto de cada agente.\n\
 • `/wari pause N` · `/wari resume N` · `/wari stop N`: controla al agente N.\n\
+• `/wari diff N [turno]`: archivos que el agente N cambió (último turno por omisión).\n\
+• `/wari revert N [turno] [--force]`: deshace lo que escribió; sin `--force` se niega si otro cambió esos archivos.\n\
+• `/wari pipeline [@nombre] texto`: corre `.wari/pipeline.json` (o `.wari/pipelines/<nombre>.json`) con gates.\n\
 • `/wari agents`: perfiles instalados.";
 
 #[cfg(test)]
@@ -93,6 +162,54 @@ mod tests {
         assert!(matches!(parse("/wari pause"), Command::Invalid(_)));
         assert!(matches!(parse("/wari pause x"), Command::Invalid(_)));
         assert!(matches!(parse("/wari baila"), Command::Invalid(_)));
+        assert_eq!(parse("/wari diff 2"), Command::Diff(2, None));
+        assert_eq!(parse("/wari diff 2 3"), Command::Diff(2, Some(3)));
+        assert_eq!(
+            parse("/wari revert 1"),
+            Command::Revert {
+                agent: 1,
+                turn: None,
+                force: false
+            }
+        );
+        assert_eq!(
+            parse("/wari revert 1 4 --force"),
+            Command::Revert {
+                agent: 1,
+                turn: Some(4),
+                force: true
+            }
+        );
+        assert_eq!(
+            parse("/wari revert 1 --force"),
+            Command::Revert {
+                agent: 1,
+                turn: None,
+                force: true
+            }
+        );
+        assert!(matches!(parse("/wari revert 1 x"), Command::Invalid(_)));
+        assert_eq!(
+            parse("/wari pipeline haz un login"),
+            Command::Pipeline {
+                name: None,
+                input: "haz un login".into()
+            }
+        );
+        assert_eq!(
+            parse("/wari pipeline @feature haz X"),
+            Command::Pipeline {
+                name: Some("feature".into()),
+                input: "haz X".into()
+            }
+        );
+        assert_eq!(
+            parse("/wari pipeline"),
+            Command::Pipeline {
+                name: None,
+                input: String::new()
+            }
+        );
     }
 
     #[test]

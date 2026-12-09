@@ -8,7 +8,7 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, InitializeRequest, NewSessionRequest, PermissionOptionKind,
     PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
 };
 use agent_client_protocol::{ByteStreams, Client};
 use tokio::process::Command;
@@ -26,14 +26,29 @@ fn project(name: &str, permissions: &str) -> std::path::PathBuf {
     d.canonicalize().unwrap()
 }
 
+/// Lo que vio el cliente.
+#[derive(Default)]
+struct Transcript {
+    /// Texto de cada respuesta.
+    texts: Vec<String>,
+    /// Motivo de fin de cada prompt.
+    stops: Vec<StopReason>,
+    /// Ids de las llamadas a herramientas que se mostraron.
+    calls: Vec<String>,
+    /// Ids de llamada de los permisos pedidos.
+    permissions: Vec<String>,
+}
+
 /// Lanza `wari acp`, hace los prompts y devuelve el texto de cada respuesta.
-/// El cliente aprueba los permisos con la opción `option`.
+/// El cliente aprueba los permisos con la opción `option`. Un prompt
+/// `!escribe <ruta> <texto>` no se envía: escribe el archivo como lo haría
+/// el autor.
 async fn session(
     dir: &std::path::Path,
     prompts: &[&str],
     option: PermissionOptionKind,
 ) -> Vec<String> {
-    session_with(dir, prompts, option, false).await
+    session_with(dir, prompts, option, false).await.texts
 }
 
 /// `abrupt`: mata a `wari` con SIGKILL antes de cerrar la conexión.
@@ -42,7 +57,7 @@ async fn session_with(
     prompts: &[&str],
     option: PermissionOptionKind,
     abrupt: bool,
-) -> Vec<String> {
+) -> Transcript {
     let mut child = Command::new(env!("CARGO_BIN_EXE_wari"))
         .args(["acp"])
         .current_dir(dir)
@@ -56,21 +71,28 @@ async fn session_with(
     let wari_pid = child.id().unwrap();
     let chunks: Arc<Mutex<String>> = Arc::default();
     let sink = chunks.clone();
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (calls_n, perms): (_, Arc<Mutex<Vec<String>>>) = (calls.clone(), Arc::default());
+    let perms_n = perms.clone();
     let prompts: Vec<String> = prompts.iter().map(|s| s.to_string()).collect();
-    let mut out = Vec::new();
+    let mut out = Transcript::default();
     let out_ref = &mut out;
+    let root = dir.to_path_buf();
     let r = tokio::time::timeout(
         Duration::from_secs(30),
         Client
             .v1()
             .on_receive_notification(
                 async move |n: SessionNotification, _cx| {
-                    if let SessionUpdate::AgentMessageChunk(ContentChunk {
-                        content: ContentBlock::Text(t),
-                        ..
-                    }) = n.update
-                    {
-                        sink.lock().unwrap().push_str(&t.text);
+                    match n.update {
+                        SessionUpdate::AgentMessageChunk(ContentChunk {
+                            content: ContentBlock::Text(t),
+                            ..
+                        }) => sink.lock().unwrap().push_str(&t.text),
+                        SessionUpdate::ToolCall(tc) => {
+                            calls_n.lock().unwrap().push(tc.tool_call_id.0.to_string())
+                        }
+                        _ => {}
                     }
                     Ok(())
                 },
@@ -78,6 +100,10 @@ async fn session_with(
             )
             .on_receive_request(
                 async move |req: RequestPermissionRequest, responder, _cx| {
+                    perms_n
+                        .lock()
+                        .unwrap()
+                        .push(req.tool_call.tool_call_id.0.to_string());
                     let id = req
                         .options
                         .iter()
@@ -104,14 +130,23 @@ async fn session_with(
                         .await?;
                     for p in &prompts {
                         chunks.lock().unwrap().clear();
-                        cx.send_request(PromptRequest::new(
-                            s.session_id.clone(),
-                            vec![ContentBlock::Text(TextContent::new(p.clone()))],
-                        ))
-                        .block_task()
-                        .await?;
+                        if let Some(rest) = p.strip_prefix("!escribe ") {
+                            let (path, text) = rest.split_once(' ').unwrap();
+                            std::fs::write(root.join(path), text).unwrap();
+                            out_ref.texts.push(String::new());
+                            out_ref.stops.push(StopReason::EndTurn);
+                            continue;
+                        }
+                        let r = cx
+                            .send_request(PromptRequest::new(
+                                s.session_id.clone(),
+                                vec![ContentBlock::Text(TextContent::new(p.clone()))],
+                            ))
+                            .block_task()
+                            .await?;
                         // las notificaciones llegan en orden antes de la respuesta
-                        out_ref.push(chunks.lock().unwrap().clone());
+                        out_ref.texts.push(chunks.lock().unwrap().clone());
+                        out_ref.stops.push(r.stop_reason);
                     }
                     if abrupt {
                         nix::sys::signal::kill(
@@ -135,6 +170,8 @@ async fn session_with(
             .unwrap();
     }
     let _ = child.kill().await;
+    out.calls = calls.lock().unwrap().clone();
+    out.permissions = perms.lock().unwrap().clone();
     out
 }
 
@@ -241,5 +278,199 @@ async fn cerrar_el_cliente_no_deja_huerfanos() {
 async fn matar_a_wari_de_golpe_no_deja_huerfanos() {
     let d = project("sigkill", "allow");
     let r = session_with(&d, &["@echo spawn"], PermissionOptionKind::AllowOnce, true).await;
-    assert_dies(grandchild(&r[0])).await;
+    assert_dies(grandchild(&r.texts[0])).await;
+}
+
+#[tokio::test]
+async fn diff_y_revert_desde_el_chat() {
+    let d = project("revert", "allow");
+    std::fs::write(d.join("a.txt"), "antes").unwrap();
+    let r = session(
+        &d,
+        &[
+            "@echo write a.txt despues",
+            "/wari diff 1",
+            "/wari revert 1",
+            "/wari diff 1",
+        ],
+        PermissionOptionKind::AllowOnce,
+    )
+    .await;
+    assert!(
+        r[1].contains("a.txt") && r[1].contains("Modified"),
+        "{:?}",
+        r[1]
+    );
+    assert!(
+        r[2].contains("revertido") && r[2].contains("Restored"),
+        "{:?}",
+        r[2]
+    );
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "antes");
+}
+
+#[tokio::test]
+async fn revert_se_niega_si_otro_cambio_el_archivo() {
+    let d = project("revert-diverge", "allow");
+    std::fs::write(d.join("a.txt"), "antes").unwrap();
+    let r = session(
+        &d,
+        &[
+            "@echo write a.txt del agente",
+            "!escribe a.txt del autor",
+            "/wari revert 1",
+            "/wari revert 1 --force",
+        ],
+        PermissionOptionKind::AllowOnce,
+    )
+    .await;
+    assert!(r[0].contains("escrito"), "{:?}", r[0]);
+    assert!(r[2].contains("no se revirtió"), "{:?}", r[2]);
+    // --force: vuelve a lo de antes del agente, pisando lo del autor.
+    assert!(r[3].contains("revertido"), "{:?}", r[3]);
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "antes");
+}
+
+fn with_pipeline(d: &std::path::Path) {
+    let p = serde_json::json!({
+        "name": "demo",
+        "steps": [
+            {"name": "escribir", "agent": "echo", "prompt": "write a.txt {{input}}"},
+            {"name": "probar", "agent": "echo", "prompt": "ping {{prev}}"}
+        ]
+    });
+    std::fs::write(d.join(".wari/pipeline.json"), p.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_con_gate_aprobado_sigue_hasta_el_final() {
+    let d = project("pipeline-si", "allow");
+    std::fs::write(d.join("a.txt"), "antes").unwrap();
+    with_pipeline(&d);
+    let r = session_with(
+        &d,
+        &["/wari pipeline nuevo"],
+        PermissionOptionKind::AllowOnce,
+        false,
+    )
+    .await;
+    let t = &r.texts[0];
+    assert!(t.contains("paso 1/2: escribir"), "{t}");
+    assert!(t.contains("escrito a.txt"), "{t}");
+    assert!(
+        t.contains("Gate tras «escribir»") && t.contains("a.txt"),
+        "{t}"
+    );
+    assert!(t.contains("pong"), "{t}");
+    assert!(t.contains("Pipeline «demo» terminado"), "{t}");
+    assert_eq!(r.permissions.len(), 1, "un gate");
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "nuevo");
+}
+
+#[tokio::test]
+async fn pipeline_con_gate_revertir_deshace_el_paso() {
+    let d = project("pipeline-revertir", "allow");
+    std::fs::write(d.join("a.txt"), "antes").unwrap();
+    with_pipeline(&d);
+    let r = session_with(
+        &d,
+        &["/wari pipeline nuevo", "/wari status"],
+        PermissionOptionKind::RejectOnce,
+        false,
+    )
+    .await;
+    let t = &r.texts[0];
+    assert!(t.contains("Revertido el turno 1"), "{t}");
+    assert!(!t.contains("pong"), "{t}");
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "antes");
+    // El agente del paso quedó parado: no ocupa un proceso.
+    assert!(r.texts[1].contains("Stopped"), "{:?}", r.texts[1]);
+}
+
+#[tokio::test]
+async fn un_agente_parado_se_sustituye_al_volver_a_llamarlo() {
+    let d = project("recrear", "allow");
+    let r = session(
+        &d,
+        &["@echo ping", "/wari stop 1", "@echo ping", "/wari status"],
+        PermissionOptionKind::AllowOnce,
+    )
+    .await;
+    assert!(r[2].contains("pong"), "{:?}", r[2]);
+    assert!(
+        r[3].contains("echo.1 | Stopped") && r[3].contains("echo.1-2 | Idle"),
+        "{:?}",
+        r[3]
+    );
+}
+
+#[tokio::test]
+async fn las_herramientas_del_hijo_se_muestran_con_id_propio() {
+    let d = project("herramientas", "forward");
+    let r = session_with(
+        &d,
+        &["@echo loop", "@echo perm"],
+        PermissionOptionKind::AllowOnce,
+        false,
+    )
+    .await;
+    assert_eq!(r.calls, ["a1-t0", "a1-t1", "a1-t2"], "{:?}", r.calls);
+    assert_eq!(r.permissions, ["a1-p1"]);
+    assert!(r.texts[1].contains("permiso: si"), "{:?}", r.texts[1]);
+}
+
+#[tokio::test]
+async fn cancelar_desde_el_cliente_termina_el_turno() {
+    let d = project("cancelar", "allow");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wari"))
+        .args(["acp"])
+        .current_dir(&d)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        Client.v1().connect_with(
+            ByteStreams::new(stdin.compat_write(), stdout.compat()),
+            async |cx| {
+                cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let s = cx
+                    .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                    .block_task()
+                    .await?;
+                let sid = s.session_id.clone();
+                let prompt = |text: &str| {
+                    PromptRequest::new(
+                        sid.clone(),
+                        vec![ContentBlock::Text(TextContent::new(text.to_string()))],
+                    )
+                };
+                // Un turno largo, un segundo prompt a la vez (se niega) y la
+                // cancelación (cierra el primero).
+                let long = cx.send_request(prompt("@echo sleep 60000")).block_task();
+                tokio::pin!(long);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let busy = cx.send_request(prompt("@echo ping")).block_task().await?;
+                assert_eq!(busy.stop_reason, StopReason::EndTurn);
+                cx.send_notification(agent_client_protocol::v1::schema::CancelNotification::new(
+                    sid.clone(),
+                ))?;
+                let r = (&mut long).await?;
+                assert_eq!(r.stop_reason, StopReason::Cancelled);
+                // Y la sesión sigue: otro turno funciona.
+                let r = cx.send_request(prompt("ping")).block_task().await?;
+                assert_eq!(r.stop_reason, StopReason::EndTurn);
+                Ok(())
+            },
+        ),
+    )
+    .await;
+    r.expect("timeout").expect("sesión");
+    let _ = child.kill().await;
 }

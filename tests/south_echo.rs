@@ -104,10 +104,11 @@ async fn la_escritura_pasa_por_checkpoint_y_se_puede_revertir() {
     assert_eq!(collect_text(&mut rx, a).await, "escrito a.txt");
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "nuevo");
     // El checkpoint guardó el contenido previo.
-    let store = wari::workspace::checkpoint::CheckpointStore::new(&dir);
-    let entries = store.list("a", 1).unwrap();
-    assert_eq!(entries.len(), 1);
-    store.revert_force("a", 1).unwrap();
+    until(&h, a, AgentState::Idle).await;
+    let (turn, files) = h.diff(a, None).await.unwrap();
+    assert_eq!((turn, files.len()), (1, 1));
+    assert_eq!(files[0].path, "a.txt");
+    h.revert(a, Some(1), false).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.join("a.txt")).unwrap(),
         "original"
@@ -120,10 +121,75 @@ async fn dos_agentes_no_escriben_el_mismo_archivo() {
     let dir = tmpdir("choque");
     let h = sup(&dir, PermissionPolicy::AllowOnce);
     let mut rx = h.subscribe();
-    let a = h.submit(spec("a"), "write x.txt uno").await.unwrap();
-    // a termina el turno y libera; para chocar, a debe seguir con el turno abierto.
-    assert_eq!(collect_text(&mut rx, a).await, "escrito x.txt");
+    // a escribe x.txt y mantiene su turno abierto: el archivo sigue siendo suyo.
+    let a = h.submit(spec("a"), "hold 20000 x.txt uno").await.unwrap();
+    loop {
+        if let Update::Event {
+            id,
+            event: TurnEvent::Text(t),
+        } = recv(&mut rx).await
+            && id == a
+        {
+            assert_eq!(t, "escrito x.txt");
+            break;
+        }
+    }
+    let b = h.submit(spec("b"), "write x.txt dos").await.unwrap();
+    // b choca: aviso y pausa; su escritura no llega a disco.
+    let (mut aviso, mut pausado) = (false, false);
+    while !(aviso && pausado) {
+        match recv(&mut rx).await {
+            Update::Notice {
+                id,
+                kind: NoticeKind::Conflict,
+                ..
+            } if id == b => aviso = true,
+            Update::State {
+                id,
+                state: AgentState::Paused,
+            } if id == b => pausado = true,
+            _ => {}
+        }
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("x.txt")).unwrap(), "uno");
+    // Reanudado, b recibe la negativa.
+    h.resume(b).await.unwrap();
+    let t = collect_text(&mut rx, b).await;
+    assert!(t.starts_with("no se pudo escribir x.txt"), "{t}");
+    assert_eq!(std::fs::read_to_string(dir.join("x.txt")).unwrap(), "uno");
+    h.cancel(a).await.unwrap();
+    until(&h, a, AgentState::Idle).await;
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn la_lectura_no_sale_del_proyecto() {
+    let dir = tmpdir("leer");
+    std::fs::write(dir.join("a.txt"), "hola").unwrap();
+    let fuera = std::env::temp_dir().join(format!("wari-south-fuera-{}", std::process::id()));
+    std::fs::write(&fuera, "secreto").unwrap();
+    let h = sup(&dir, PermissionPolicy::AllowOnce);
+    let mut rx = h.subscribe();
+    let a = h
+        .submit(spec("a"), &format!("read {}", dir.join("a.txt").display()))
+        .await
+        .unwrap();
+    assert_eq!(collect_text(&mut rx, a).await, "leído: hola");
+    until(&h, a, AgentState::Idle).await;
+    h.prompt(a, &format!("read {}", fuera.display()))
+        .await
+        .unwrap();
+    let t = collect_text(&mut rx, a).await;
+    assert!(t.starts_with("no se pudo leer"), "{t}");
+    std::fs::remove_file(fuera).ok();
+    h.shutdown().await;
+}
+
+async fn recv(rx: &mut tokio::sync::broadcast::Receiver<Update>) -> Update {
+    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("timeout")
+        .unwrap()
 }
 
 #[tokio::test]
@@ -134,7 +200,9 @@ async fn bucle_de_herramientas_avisa_y_pausa_al_agente_real() {
     let a = h.submit(spec("a"), "loop").await.unwrap();
     let mut aviso = false;
     let mut pausado = false;
-    loop {
+    // El SIGSTOP puede llegar antes o después de que el eco termine su turno:
+    // si llega antes, el turno no acaba hasta reanudar.
+    while !(aviso && pausado) {
         match tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
             .expect("timeout")
@@ -148,13 +216,16 @@ async fn bucle_de_herramientas_avisa_y_pausa_al_agente_real() {
                 state: AgentState::Paused,
                 ..
             } => pausado = true,
-            Update::TurnEnded { .. } => break,
             _ => {}
         }
     }
-    assert!(aviso && pausado, "aviso={aviso} pausado={pausado}");
     let _ = h.resume(a).await; // si el turno ya terminó no hay nada que reanudar
     until(&h, a, AgentState::Idle).await;
+    // Y el agente sigue sano: otro turno funciona (no quedó congelado). Una
+    // suscripción nueva: la anterior aún guarda eventos del turno del bucle.
+    let mut rx2 = h.subscribe();
+    h.prompt(a, "ping").await.unwrap();
+    assert_eq!(collect_text(&mut rx2, a).await, "pong");
     h.shutdown().await;
 }
 

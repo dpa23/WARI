@@ -4,6 +4,8 @@
 //! Comandos en el texto del prompt:
 //! - `ping` → `pong`
 //! - `write <ruta> <texto>` → escribe con `fs/write_text_file` del cliente
+//! - `hold <ms> <ruta> <texto>` → escribe y mantiene el turno abierto (cancelable)
+//! - `read <ruta>` → lee con `fs/read_text_file` del cliente
 //! - `loop` → tres llamadas idénticas a una herramienta
 //! - `sleep <ms>` → espera (cancelable)
 //! - `spawn` → lanza un nieto `sleep 300` y dice su pid
@@ -20,9 +22,10 @@ use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
     InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
-    TextContent, ToolCall, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate, WriteTextFileRequest,
+    PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification,
+    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
+    UsageUpdate, WriteTextFileRequest,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 use tokio::sync::Notify;
@@ -36,6 +39,28 @@ struct Shared {
 
 fn say(cx: &ConnectionTo<Client>, sid: &SessionId, update: SessionUpdate) {
     let _ = cx.send_notification(SessionNotification::new(sid.clone(), update));
+}
+
+/// Escribe por el cliente; devuelve el texto de respuesta.
+async fn write(
+    cx: &ConnectionTo<Client>,
+    sid: &SessionId,
+    abs: std::path::PathBuf,
+    path: &str,
+    body: &str,
+) -> String {
+    let r = cx
+        .send_request(WriteTextFileRequest::new(
+            sid.clone(),
+            abs,
+            body.to_string(),
+        ))
+        .block_task()
+        .await;
+    match r {
+        Ok(_) => format!("escrito {path}"),
+        Err(e) => format!("no se pudo escribir {path}: {e}"),
+    }
 }
 
 fn text(cx: &ConnectionTo<Client>, sid: &SessionId, s: impl Into<String>) {
@@ -133,21 +158,31 @@ async fn run_prompt(
     match (words.next().unwrap_or(""), words.next(), words.next()) {
         ("ping", ..) => text(cx, &sid, "pong"),
         ("write", Some(path), body) => {
-            let abs = cwd.join(path);
+            let msg = write(cx, &sid, cwd.join(path), path, body.unwrap_or("")).await;
+            text(cx, &sid, msg);
+        }
+        ("hold", Some(ms), rest) => {
+            let rest = rest.unwrap_or("");
+            let (path, body) = rest.split_once(' ').unwrap_or((rest, ""));
+            let msg = write(cx, &sid, cwd.join(path), path, body).await;
+            text(cx, &sid, msg);
+            let d = Duration::from_millis(ms.parse().unwrap_or(0));
+            tokio::select! {
+                _ = tokio::time::sleep(d) => text(cx, &sid, "; suelto"),
+                _ = cancel.notified() => return StopReason::Cancelled,
+            }
+        }
+        ("read", Some(path), _) => {
             let r = cx
-                .send_request(WriteTextFileRequest::new(
-                    sid.clone(),
-                    abs,
-                    body.unwrap_or("").to_string(),
-                ))
+                .send_request(ReadTextFileRequest::new(sid.clone(), path))
                 .block_task()
                 .await;
             text(
                 cx,
                 &sid,
                 match r {
-                    Ok(_) => format!("escrito {path}"),
-                    Err(e) => format!("no se pudo escribir {path}: {e}"),
+                    Ok(r) => format!("leído: {}", r.content),
+                    Err(e) => format!("no se pudo leer {path}: {e}"),
                 },
             );
         }

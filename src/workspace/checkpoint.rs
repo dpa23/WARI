@@ -1,4 +1,7 @@
-//! Checkpoints por (agente, turno) bajo `<raíz>/.wari/checkpoints/<agente>/<turno>/`.
+//! Checkpoints por (agente, turno) bajo `<raíz>/.wari/checkpoints/<agente>/<turno>/`
+//! (o `<raíz>/.wari/checkpoints/<ejecución>/<agente>/<turno>/` con
+//! [`CheckpointStore::in_run`], para que dos ejecuciones con los mismos
+//! nombres de agente no compartan copias).
 //!
 //! Antes de que un agente toque un archivo se guarda su contenido previo (o
 //! "no existía") **solo la primera vez** por (agente, turno, ruta). Un
@@ -143,13 +146,25 @@ struct Resolved {
 #[derive(Debug, Clone)]
 pub struct CheckpointStore {
     root: PathBuf,
+    run: Option<String>,
 }
 
 const MANIFEST: &str = "manifest.json";
 
 impl CheckpointStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            run: None,
+        }
+    }
+
+    /// Separa los checkpoints de esta ejecución en su propia carpeta. `run`
+    /// sigue las reglas de los nombres de agente.
+    pub fn in_run(mut self, run: &str) -> Result<Self> {
+        validate_name(run)?;
+        self.run = Some(run.to_string());
+        Ok(self)
     }
 
     pub fn root(&self) -> &Path {
@@ -379,7 +394,11 @@ impl CheckpointStore {
     // ---- internos ----
 
     fn agent_dir(&self, agent: &str) -> PathBuf {
-        self.root.join(".wari").join("checkpoints").join(agent)
+        let base = self.root.join(".wari").join("checkpoints");
+        match &self.run {
+            Some(run) => base.join(run).join(agent),
+            None => base.join(agent),
+        }
     }
 
     fn turn_dir(&self, agent: &str, turn: u32) -> PathBuf {
@@ -419,6 +438,14 @@ impl CheckpointStore {
             )));
         }
         Ok(bytes)
+    }
+
+    /// Ruta canónica bajo la raíz y su forma relativa (`a/b.rs`), con las
+    /// mismas reglas que [`save`](Self::save): dentro de la raíz, fuera de
+    /// `.wari/` y sin symlink final. Las rutas relativas son relativas a la raíz.
+    pub fn resolve_path(&self, path: &Path) -> Result<(PathBuf, String)> {
+        let r = self.resolve(path, true)?;
+        Ok((r.abs, r.rel))
     }
 
     /// Valida `path` bajo la raíz. `allow_abs`: acepta rutas absolutas (las

@@ -15,7 +15,7 @@ name = "wari"
 path = "src/main.rs"
 
 [dependencies]
-agent-client-protocol = { version = "5.7", features = ["stdio"] }
+agent-client-protocol = { version = "5.7", features = ["stdio", "unstable_end_turn_token_usage"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "io-std", "sync", "time", "signal", "fs"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 futures = "0.3"

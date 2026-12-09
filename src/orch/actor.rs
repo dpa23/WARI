@@ -14,7 +14,7 @@ use super::{
     AgentId, AgentSpec, AgentState, Driver, Launcher, NoticeKind, OrchError, Snapshot, TurnEnd,
     TurnEvent, Update,
 };
-use crate::workspace::checkpoint::CheckpointStore;
+use crate::workspace::checkpoint::{CheckpointStore, DiffEntry, RevertedFile};
 use crate::workspace::owner::OwnerTable;
 
 #[derive(Debug, Clone)]
@@ -68,10 +68,25 @@ enum Cmd {
     Status {
         reply: oneshot::Sender<Vec<Snapshot>>,
     },
+    Written {
+        id: AgentId,
+        path: std::path::PathBuf,
+    },
+    Diff {
+        id: AgentId,
+        turn: Option<u32>,
+        reply: oneshot::Sender<Result<(u32, Vec<DiffEntry>), String>>,
+    },
+    Revert {
+        id: AgentId,
+        turn: Option<u32>,
+        force: bool,
+        reply: oneshot::Sender<Result<(u32, Vec<RevertedFile>), String>>,
+    },
     GateWrite {
         id: AgentId,
         path: std::path::PathBuf,
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<std::path::PathBuf, String>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -151,6 +166,39 @@ impl Handle {
             .map_err(|_| OrchError::Closed)?;
         rx.await.map_err(|_| OrchError::Closed)
     }
+    /// Resumen de cambios del turno (el último si `turn` es `None`).
+    pub async fn diff(
+        &self,
+        id: AgentId,
+        turn: Option<u32>,
+    ) -> Result<(u32, Vec<DiffEntry>), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Diff { id, turn, reply })
+            .map_err(|_| OrchError::Closed.to_string())?;
+        rx.await.map_err(|_| OrchError::Closed.to_string())?
+    }
+
+    /// Deshace lo que el agente escribió en un turno (el último si `None`).
+    /// Sin `force`, se niega si alguien más cambió esos archivos después.
+    pub async fn revert(
+        &self,
+        id: AgentId,
+        turn: Option<u32>,
+        force: bool,
+    ) -> Result<(u32, Vec<RevertedFile>), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Revert {
+                id,
+                turn,
+                force,
+                reply,
+            })
+            .map_err(|_| OrchError::Closed.to_string())?;
+        rx.await.map_err(|_| OrchError::Closed.to_string())?
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<Update> {
         self.updates.subscribe()
     }
@@ -179,6 +227,9 @@ struct Agent {
     slot: bool,
     note: Option<String>,
     stopping: bool,
+    /// Lanzamiento en curso (proceso + handshake ACP). Abortarlo suelta el
+    /// proceso, cuyo `Drop` mata al grupo.
+    launch: Option<tokio::task::JoinHandle<()>>,
 }
 
 /// Puerta de escritura de un agente: el broker de `acp_south` la consulta
@@ -190,9 +241,10 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// Reclama el archivo y guarda su checkpoint. `Err` es el motivo de la
-    /// negativa (choque con otro agente, archivo fuera del proyecto, …).
-    pub async fn write(&self, path: &std::path::Path) -> Result<(), String> {
+    /// Reclama el archivo y guarda su checkpoint. Devuelve la ruta canónica
+    /// donde escribir; `Err` es el motivo de la negativa (choque con otro
+    /// agente, archivo fuera del proyecto, agente parado, …).
+    pub async fn write(&self, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Cmd::GateWrite {
@@ -204,15 +256,38 @@ impl Gate {
         rx.await
             .map_err(|_| "el supervisor está cerrado".to_string())?
     }
+
+    /// Registra lo escrito, para que revertir detecte cambios de terceros.
+    pub fn written(&self, path: &std::path::Path) {
+        let _ = self.tx.send(Cmd::Written {
+            id: self.id,
+            path: path.to_path_buf(),
+        });
+    }
 }
 
 pub struct Supervisor;
+
+/// Identificador de esta ejecución del supervisor. Los nombres de agente se
+/// repiten entre ejecuciones (`opencode.1`); los checkpoints no deben.
+fn run_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!(
+        "{secs}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 impl Supervisor {
     /// Arranca el actor. `launcher` crea los drivers de los agentes.
     pub fn spawn(config: SupervisorConfig, launcher: Arc<dyn Launcher>) -> Handle {
         let (tx, rx) = mpsc::unbounded_channel();
-        let (updates, _) = broadcast::channel(1024);
+        let (updates, _) = broadcast::channel(4096);
         let handle = Handle {
             tx: tx.clone(),
             updates: updates.clone(),
@@ -229,7 +304,11 @@ impl Supervisor {
                 .root
                 .as_deref()
                 .map_or_else(OwnerTable::new, OwnerTable::with_root),
-            checkpoints: config.root.as_deref().map(CheckpointStore::new),
+            checkpoints: config.root.as_deref().map(|r| {
+                CheckpointStore::new(r)
+                    .in_run(&run_id())
+                    .expect("identificador de ejecución válido")
+            }),
             closing: false,
         };
         tokio::spawn(state.run(rx));
@@ -325,6 +404,18 @@ impl State {
             Cmd::Event { id, seq, event } => self.event(id, seq, event),
             Cmd::TurnDone { id, seq, end } => self.turn_done(id, seq, end),
             Cmd::TimeCheck { id, seq } => self.time_check(id, seq),
+            Cmd::Written { id, path } => self.written(id, &path),
+            Cmd::Diff { id, turn, reply } => {
+                let _ = reply.send(self.diff(id, turn));
+            }
+            Cmd::Revert {
+                id,
+                turn,
+                force,
+                reply,
+            } => {
+                let _ = reply.send(self.revert(id, turn, force));
+            }
             Cmd::GateWrite { id, path, reply } => {
                 let _ = reply.send(self.gate_write(id, &path));
             }
@@ -347,9 +438,16 @@ impl State {
         }
     }
 
-    fn submit(&mut self, spec: AgentSpec, prompt: String) -> Result<AgentId, OrchError> {
+    fn submit(&mut self, mut spec: AgentSpec, prompt: String) -> Result<AgentId, OrchError> {
         if self.closing {
             return Err(OrchError::Closed);
+        }
+        // Propiedad y checkpoints van por nombre: dos agentes no lo comparten.
+        let base = spec.name.clone();
+        let mut k = 2;
+        while self.agents.values().any(|a| a.spec.name == spec.name) {
+            spec.name = format!("{base}-{k}");
+            k += 1;
         }
         let id = AgentId(self.next_id);
         self.next_id += 1;
@@ -365,6 +463,7 @@ impl State {
             slot: false,
             note: None,
             stopping: false,
+            launch: None,
         };
         self.agents.insert(id, agent);
         self.emit(Update::State {
@@ -409,6 +508,10 @@ impl State {
             if a.state != AgentState::Queued || a.pending.is_empty() {
                 continue;
             }
+            if a.launch.is_some() {
+                // Ya tiene cupo y su lanzamiento arrancará el turno pendiente.
+                continue;
+            }
             if let Some(e) = a.usage.exceeded(&a.spec.budget) {
                 a.pending.clear();
                 a.note = Some(format!("presupuesto agotado: {e}"));
@@ -416,13 +519,17 @@ impl State {
                     "{} no puede seguir: presupuesto de {e} agotado",
                     a.spec.name
                 );
-                self.set_state(id, AgentState::Idle);
+                // El aviso va antes del cambio de estado: quien sigue el turno
+                // deja de escuchar al ver el estado final.
                 self.notice(id, NoticeKind::Budget, text);
+                self.set_state(id, AgentState::Idle);
                 continue;
             }
             a.slot = true;
             match a.driver.clone() {
-                Some(d) => self.start_turn(id, d),
+                Some(d) => {
+                    self.start_turn(id, d);
+                }
                 None => {
                     let fut = self.launcher.launch(
                         id,
@@ -433,10 +540,10 @@ impl State {
                         },
                     );
                     let tx = self.tx.clone();
-                    tokio::spawn(async move {
+                    a.launch = Some(tokio::spawn(async move {
                         let result = fut.await;
                         let _ = tx.send(Cmd::Launched { id, result });
-                    });
+                    }));
                 }
             }
         }
@@ -449,6 +556,7 @@ impl State {
             }
             return;
         };
+        a.launch = None;
         if a.stopping || self.closing {
             if let Ok(d) = result {
                 tokio::spawn(async move { d.shutdown().await });
@@ -458,24 +566,29 @@ impl State {
         match result {
             Ok(d) => {
                 a.driver = Some(d.clone());
-                self.start_turn(id, d);
+                if !self.start_turn(id, d) {
+                    // Se canceló mientras se lanzaba: queda en reposo y suelta el cupo.
+                    self.pump();
+                }
             }
             Err(e) => {
                 a.slot = false;
                 a.pending.clear();
                 a.note = Some(e.clone());
-                self.set_state(id, AgentState::Failed);
                 self.notice(id, NoticeKind::Error, format!("no se pudo lanzar: {e}"));
+                self.set_state(id, AgentState::Failed);
                 self.pump();
             }
         }
     }
 
-    fn start_turn(&mut self, id: AgentId, driver: Arc<dyn Driver>) {
+    /// Arranca el siguiente turno pendiente. `false` si no había ninguno (el
+    /// agente suelta el cupo).
+    fn start_turn(&mut self, id: AgentId, driver: Arc<dyn Driver>) -> bool {
         let a = self.agents.get_mut(&id).expect("agente existente");
         let Some(text) = a.pending.pop_front() else {
             a.slot = false;
-            return;
+            return false;
         };
         a.seq += 1;
         a.usage.turns += 1;
@@ -487,22 +600,31 @@ impl State {
         if let Some(left) = left {
             self.arm_timer(id, seq, left);
         }
+        true
     }
 
     fn spawn_turn(&self, id: AgentId, seq: u64, driver: Arc<dyn Driver>, text: String) {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-            let fwd_tx = tx.clone();
-            let fwd = tokio::spawn(async move {
-                while let Some(event) = ev_rx.recv().await {
-                    if fwd_tx.send(Cmd::Event { id, seq, event }).is_err() {
-                        break;
+            let turn = driver.prompt(text, ev_tx);
+            tokio::pin!(turn);
+            let end = loop {
+                tokio::select! {
+                    biased;
+                    Some(event) = ev_rx.recv() => {
+                        if tx.send(Cmd::Event { id, seq, event }).is_err() {
+                            return;
+                        }
                     }
+                    end = &mut turn => break end,
                 }
-            });
-            let end = driver.prompt(text, ev_tx).await;
-            let _ = fwd.await; // vaciar los eventos antes de avisar del fin
+            };
+            // Lo que el driver dejó en el canal antes de terminar, sin esperar
+            // a que suelte su emisor (podría no hacerlo nunca).
+            while let Ok(event) = ev_rx.try_recv() {
+                let _ = tx.send(Cmd::Event { id, seq, event });
+            }
             let _ = tx.send(Cmd::TurnDone { id, seq, end });
         });
     }
@@ -527,7 +649,12 @@ impl State {
         if let Some(since) = a.running_since {
             usage.active += since.elapsed();
         }
-        if let Some(e) = usage.exceeded(&a.spec.budget) {
+        // Los turnos se comprueban al empezar uno, no a mitad.
+        let budget = Budget {
+            max_turns: None,
+            ..a.spec.budget
+        };
+        if let Some(e) = usage.exceeded(&budget) {
             self.exceed(id, e);
         }
     }
@@ -541,10 +668,32 @@ impl State {
             "{} agotó su presupuesto de {e}; turno cancelado",
             a.spec.name
         );
-        if let Some(d) = &a.driver {
+        self.notice(id, NoticeKind::Budget, text);
+        // Congelado no atendería la cancelación.
+        self.thaw(id);
+        if let Some(d) = self.agents.get(&id).and_then(|a| a.driver.clone()) {
             d.cancel();
         }
-        self.notice(id, NoticeKind::Budget, text);
+    }
+
+    /// Si está pausado, lo reanuda (para que atienda una cancelación) con el
+    /// estado y el plazo de tiempo al día.
+    fn thaw(&mut self, id: AgentId) {
+        let Some(a) = self.agents.get_mut(&id) else {
+            return;
+        };
+        if a.state != AgentState::Paused {
+            return;
+        }
+        if let Some(d) = &a.driver {
+            let _ = d.resume();
+        }
+        a.running_since = Some(Instant::now());
+        let (seq, left) = (a.seq, a.usage.time_left(&a.spec.budget));
+        self.set_state(id, AgentState::Running);
+        if let Some(left) = left {
+            self.arm_timer(id, seq, left);
+        }
     }
 
     fn event(&mut self, id: AgentId, seq: u64, event: TurnEvent) {
@@ -583,7 +732,17 @@ impl State {
             TurnEvent::Edit { path } => {
                 a.detector.note_edit();
                 let name = a.spec.name.clone();
-                match self.owners.claim(&name, path) {
+                // Solo cuenta lo que cae dentro del proyecto, con la misma
+                // clave que la puerta de escritura.
+                let key = match &self.checkpoints {
+                    Some(store) => store.resolve_path(path).ok().map(|(_, rel)| rel.into()),
+                    None => Some(path.clone()),
+                };
+                let claim = match &key {
+                    Some(k) => self.owners.claim(&name, k),
+                    None => Ok(()),
+                };
+                match claim {
                     Ok(()) => {}
                     Err(c) => {
                         pause_reason = Some((
@@ -609,15 +768,29 @@ impl State {
         }
     }
 
-    /// Antes de que un agente escriba: propiedad y copia previa.
-    fn gate_write(&mut self, id: AgentId, path: &std::path::Path) -> Result<(), String> {
+    /// Antes de que un agente escriba: propiedad y copia previa. Devuelve la
+    /// ruta canónica en la que escribir.
+    fn gate_write(
+        &mut self,
+        id: AgentId,
+        path: &std::path::Path,
+    ) -> Result<std::path::PathBuf, String> {
         let Some(a) = self.agents.get_mut(&id) else {
             return Err("agente desconocido".into());
         };
+        if a.stopping || !matches!(a.state, AgentState::Running | AgentState::Paused) {
+            return Err(format!("{} no tiene un turno en curso", a.spec.name));
+        }
+        let Some(store) = &self.checkpoints else {
+            return Err("sin proyecto: WARI no escribe fuera de un proyecto".into());
+        };
         let name = a.spec.name.clone();
         let turn = a.usage.turns;
+        let (abs, rel) = store.resolve_path(path).map_err(|e| e.to_string())?;
         a.detector.note_edit();
-        if let Err(c) = self.owners.claim(&name, path) {
+        let rel_path = std::path::Path::new(&rel);
+        let already_mine = self.owners.owner_of(rel_path) == Some(name.as_str());
+        if let Err(c) = self.owners.claim(&name, rel_path) {
             let text = format!(
                 "choque: {name} quiere editar {} pero es de {}",
                 c.path.display(),
@@ -627,12 +800,80 @@ impl State {
             let _ = self.pause(id, Some(&text));
             return Err(text);
         }
-        if let Some(store) = &self.checkpoints {
-            store
-                .save(&name, turn, path)
-                .map_err(|e| format!("checkpoint: {e}"))?;
+        if let Some(store) = &self.checkpoints
+            && let Err(e) = store.save(&name, turn, &abs)
+        {
+            if !already_mine {
+                self.owners.release(&name, rel_path);
+            }
+            return Err(format!("checkpoint: {e}"));
         }
-        Ok(())
+        Ok(abs)
+    }
+
+    fn written(&mut self, id: AgentId, path: &std::path::Path) {
+        let (Some(a), Some(store)) = (self.agents.get(&id), &self.checkpoints) else {
+            return;
+        };
+        if let Err(e) = store.record_written(&a.spec.name, a.usage.turns, path) {
+            self.notice(id, NoticeKind::Error, format!("checkpoint: {e}"));
+        }
+    }
+
+    /// Agente, almacén y turno (el último con checkpoint si no se indica).
+    fn turn_of(
+        &self,
+        id: AgentId,
+        turn: Option<u32>,
+    ) -> Result<(String, &CheckpointStore, u32), String> {
+        let a = self
+            .agents
+            .get(&id)
+            .ok_or_else(|| OrchError::Unknown(id).to_string())?;
+        let store = self
+            .checkpoints
+            .as_ref()
+            .ok_or("sin proyecto: no hay checkpoints")?;
+        let name = a.spec.name.clone();
+        let turn = match turn {
+            Some(t) => t,
+            None => *store
+                .turns(&name)
+                .map_err(|e| e.to_string())?
+                .last()
+                .ok_or_else(|| format!("{name} no ha escrito nada todavía"))?,
+        };
+        Ok((name, store, turn))
+    }
+
+    fn diff(&self, id: AgentId, turn: Option<u32>) -> Result<(u32, Vec<DiffEntry>), String> {
+        let (name, store, turn) = self.turn_of(id, turn)?;
+        Ok((
+            turn,
+            store.diff_summary(&name, turn).map_err(|e| e.to_string())?,
+        ))
+    }
+
+    fn revert(
+        &self,
+        id: AgentId,
+        turn: Option<u32>,
+        force: bool,
+    ) -> Result<(u32, Vec<RevertedFile>), String> {
+        let state = self.agents.get(&id).map(|a| a.state);
+        if matches!(
+            state,
+            Some(AgentState::Running | AgentState::Paused | AgentState::Queued)
+        ) {
+            return Err("el agente tiene un turno en curso: páralo o espera a que termine".into());
+        }
+        let (name, store, turn) = self.turn_of(id, turn)?;
+        let r = if force {
+            store.revert_force(&name, turn)
+        } else {
+            store.revert(&name, turn)
+        };
+        r.map(|files| (turn, files)).map_err(|e| e.to_string())
     }
 
     fn turn_done(&mut self, id: AgentId, seq: u64, end: TurnEnd) {
@@ -662,6 +903,25 @@ impl State {
         };
         let stopping = a.stopping;
         self.owners.release_agent(&name);
+        // Avisos antes de `TurnEnded` y del estado: quien sigue el turno deja
+        // de escuchar en cuanto los ve.
+        if !stopping {
+            if let TurnEnd::Failed(e) = &end {
+                if let Some(a) = self.agents.get_mut(&id) {
+                    a.note = Some(e.clone());
+                }
+                self.notice(id, NoticeKind::Error, format!("{name}: {e}"));
+            }
+            if let Some(LoopKind::Turns { count }) = looped {
+                self.notice(
+                    id,
+                    NoticeKind::Loop,
+                    format!(
+                        "bucle: {name} hizo {count} turnos seguidos sin cambiar ningún archivo"
+                    ),
+                );
+            }
+        }
         self.emit(Update::TurnEnded {
             id,
             end: end.clone(),
@@ -672,22 +932,7 @@ impl State {
             } else {
                 AgentState::Idle
             };
-            if let TurnEnd::Failed(e) = &end {
-                if let Some(a) = self.agents.get_mut(&id) {
-                    a.note = Some(e.clone());
-                }
-                self.notice(id, NoticeKind::Error, format!("{name}: {e}"));
-            }
             self.set_state(id, state);
-            if let Some(LoopKind::Turns { count }) = looped {
-                self.notice(
-                    id,
-                    NoticeKind::Loop,
-                    format!(
-                        "bucle: {name} hizo {count} turnos seguidos sin cambiar ningún archivo"
-                    ),
-                );
-            }
         }
         self.pump();
     }
@@ -729,11 +974,7 @@ impl State {
         match a.state {
             AgentState::Running | AgentState::Paused => {
                 let driver = a.driver.clone().ok_or(OrchError::State(a.state))?;
-                if a.state == AgentState::Paused {
-                    let _ = driver.resume();
-                    a.running_since = Some(Instant::now());
-                    a.state = AgentState::Running;
-                }
+                self.thaw(id);
                 driver.cancel();
                 Ok(())
             }
@@ -758,6 +999,10 @@ impl State {
         a.running_since = None;
         let name = a.spec.name.clone();
         let driver = a.driver.take();
+        if let Some(h) = a.launch.take() {
+            // Soltar el lanzamiento suelta el proceso: su `Drop` mata al grupo.
+            h.abort();
+        }
         self.queue.retain(|q| *q != id);
         self.owners.release_agent(&name);
         self.set_state(id, AgentState::Stopped);
@@ -773,15 +1018,23 @@ impl State {
         self.closing = true;
         self.queue.clear();
         let mut drivers = Vec::new();
+        let mut launches = Vec::new();
         for a in self.agents.values_mut() {
             a.stopping = true;
             a.state = AgentState::Stopped;
             if let Some(d) = a.driver.take() {
                 drivers.push(d);
             }
+            if let Some(h) = a.launch.take() {
+                h.abort();
+                launches.push(h);
+            }
         }
-        for d in drivers {
-            d.shutdown().await;
+        // Esperar a que los lanzamientos abortados suelten sus procesos.
+        for h in launches {
+            let _ = h.await;
         }
+        // En paralelo: cada uno puede tardar su gracia.
+        futures::future::join_all(drivers.iter().map(|d| d.shutdown())).await;
     }
 }

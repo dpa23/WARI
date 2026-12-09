@@ -15,6 +15,10 @@ struct Fake {
     paused: Arc<AtomicBool>,
     shut: Arc<AtomicBool>,
     turns: Arc<AtomicUsize>,
+    /// Cancelación recibida congelado: se atiende al reanudar.
+    pending_cancel: AtomicBool,
+    /// Canal de eventos del turno en curso, para inyectar eventos tardíos.
+    events: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
 }
 
 impl Driver for Fake {
@@ -25,6 +29,7 @@ impl Driver for Fake {
     ) -> BoxFuture<'_, TurnEnd> {
         Box::pin(async move {
             self.turns.fetch_add(1, Ordering::SeqCst);
+            *self.events.lock().unwrap() = Some(events.clone());
             for e in &self.script {
                 let _ = events.send(e.clone());
             }
@@ -40,10 +45,18 @@ impl Driver for Fake {
     }
     fn resume(&self) -> Result<(), String> {
         self.paused.store(false, Ordering::SeqCst);
+        if self.pending_cancel.swap(false, Ordering::SeqCst) {
+            self.cancelled.notify_one();
+        }
         Ok(())
     }
     fn cancel(&self) {
-        self.cancelled.notify_one();
+        // Un proceso congelado no lee la cancelación hasta que lo reanudan.
+        if self.paused.load(Ordering::SeqCst) {
+            self.pending_cancel.store(true, Ordering::SeqCst);
+        } else {
+            self.cancelled.notify_one();
+        }
     }
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
@@ -59,11 +72,31 @@ struct Probe {
     paused: Arc<AtomicBool>,
     shut: Arc<AtomicBool>,
     turns: Arc<AtomicUsize>,
+    events: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
 }
 
 struct FakeLauncher {
     script: Vec<TurnEvent>,
     probes: Mutex<Vec<Probe>>,
+    /// Si está, cada lanzamiento espera un `notify_one` antes de terminar.
+    hold: Option<Arc<Notify>>,
+    /// Lanzamientos soltados antes de terminar (abortados por el supervisor).
+    dropped: Arc<AtomicUsize>,
+    /// Si está, el lanzamiento falla con este motivo.
+    fail: Option<String>,
+    /// Puertas de escritura recibidas, en orden de lanzamiento.
+    gates: Mutex<Vec<Gate>>,
+}
+
+/// Cuenta un lanzamiento soltado a medias.
+struct OnDrop(Arc<AtomicUsize>, bool);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl Launcher for FakeLauncher {
@@ -71,8 +104,9 @@ impl Launcher for FakeLauncher {
         &self,
         _id: AgentId,
         _spec: &AgentSpec,
-        _gate: Gate,
+        gate: Gate,
     ) -> BoxFuture<'static, Result<Arc<dyn Driver>, String>> {
+        self.gates.lock().unwrap().push(gate);
         let p = Probe::default();
         self.probes.lock().unwrap().push(p.clone());
         let d = Fake {
@@ -82,8 +116,21 @@ impl Launcher for FakeLauncher {
             paused: p.paused,
             shut: p.shut,
             turns: p.turns,
+            pending_cancel: AtomicBool::new(false),
+            events: p.events,
         };
-        Box::pin(async move { Ok(Arc::new(d) as Arc<dyn Driver>) })
+        let (hold, dropped) = (self.hold.clone(), self.dropped.clone());
+        if let Some(e) = self.fail.clone() {
+            return Box::pin(async move { Err(e) });
+        }
+        Box::pin(async move {
+            let mut done = OnDrop(dropped, false);
+            if let Some(h) = hold {
+                h.notified().await;
+            }
+            done.1 = true;
+            Ok(Arc::new(d) as Arc<dyn Driver>)
+        })
     }
 }
 
@@ -97,15 +144,36 @@ fn spec(name: &str) -> AgentSpec {
 }
 
 fn sup(script: Vec<TurnEvent>, max_active: usize) -> (Handle, Arc<FakeLauncher>) {
+    sup_with(script, max_active, None)
+}
+
+fn sup_with(
+    script: Vec<TurnEvent>,
+    max_active: usize,
+    hold: Option<Arc<Notify>>,
+) -> (Handle, Arc<FakeLauncher>) {
+    sup_full(script, max_active, hold, None)
+}
+
+fn sup_full(
+    script: Vec<TurnEvent>,
+    max_active: usize,
+    hold: Option<Arc<Notify>>,
+    root: Option<std::path::PathBuf>,
+) -> (Handle, Arc<FakeLauncher>) {
     let l = Arc::new(FakeLauncher {
         script,
         probes: Mutex::new(Vec::new()),
+        hold,
+        dropped: Arc::default(),
+        fail: None,
+        gates: Mutex::default(),
     });
     let h = Supervisor::spawn(
         SupervisorConfig {
             max_active,
             loops: LoopLimits::default(),
-            root: None,
+            root,
         },
         l.clone(),
     );
@@ -280,4 +348,271 @@ async fn un_segundo_turno_reutiliza_el_driver() {
     assert_eq!(l.probes.lock().unwrap().len(), 1, "un solo lanzamiento");
     assert_eq!(l.probes.lock().unwrap()[0].turns.load(Ordering::SeqCst), 2);
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelar_mientras_se_lanza_no_lanza_dos_veces() {
+    let hold = Arc::new(Notify::new());
+    let (h, l) = sup_with(vec![], 2, Some(hold.clone()));
+    let a = h.submit(spec("a"), "uno").await.unwrap();
+    // a se está lanzando con el cupo; cancelar lo deja en reposo.
+    h.cancel(a).await.unwrap();
+    assert_eq!(state_of(&h, a).await, AgentState::Idle);
+    // Un turno nuevo antes de que acabe el lanzamiento no lanza otra vez: lo
+    // arranca el lanzamiento en curso.
+    h.prompt(a, "dos").await.unwrap();
+    assert_eq!(
+        l.probes.lock().unwrap().len(),
+        1,
+        "un solo lanzamiento de a"
+    );
+    hold.notify_one();
+    until(&h, a, AgentState::Running).await;
+    assert_eq!(l.probes.lock().unwrap().len(), 1);
+    assert_eq!(l.probes.lock().unwrap()[0].turns.load(Ordering::SeqCst), 1);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelar_el_lanzamiento_suelta_el_cupo_al_terminar() {
+    let hold = Arc::new(Notify::new());
+    let (h, _l) = sup_with(vec![], 1, Some(hold.clone()));
+    let a = h.submit(spec("a"), "uno").await.unwrap();
+    let b = h.submit(spec("b"), "x").await.unwrap();
+    h.cancel(a).await.unwrap();
+    assert_eq!(state_of(&h, b).await, AgentState::Queued);
+    hold.notify_one(); // termina el lanzamiento de a: sin turno, suelta el cupo
+    hold.notify_one(); // y el de b
+    until(&h, b, AgentState::Running).await;
+    assert_eq!(state_of(&h, a).await, AgentState::Idle);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn parar_o_cerrar_durante_el_lanzamiento_lo_aborta() {
+    let hold = Arc::new(Notify::new());
+    let (h, l) = sup_with(vec![], 2, Some(hold));
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    let _b = h.submit(spec("b"), "x").await.unwrap();
+    h.stop(a).await.unwrap();
+    for _ in 0..200 {
+        if l.dropped.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        l.dropped.load(Ordering::SeqCst),
+        1,
+        "stop aborta el lanzamiento"
+    );
+    h.shutdown().await;
+    assert_eq!(
+        l.dropped.load(Ordering::SeqCst),
+        2,
+        "shutdown espera a los lanzamientos abortados"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_plazo_de_tiempo_no_mira_los_turnos() {
+    let (h, _l) = sup(vec![], 2);
+    let mut s = spec("a");
+    s.budget.max_turns = Some(1);
+    s.budget.max_active = Some(Duration::from_secs(10));
+    let a = h.submit(s, "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    h.pause(a).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    h.resume(a).await.unwrap();
+    // El plazo armado al empezar vence a los 10 s de reloj, con 9 s activos:
+    // no debe cancelar por haber gastado su único turno.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    assert_eq!(state_of(&h, a).await, AgentState::Running);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    until(&h, a, AgentState::Idle).await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelar_en_pausa_reanuda_y_lo_dice() {
+    let (h, l) = sup(vec![], 2);
+    let mut rx = h.subscribe();
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    h.pause(a).await.unwrap();
+    h.cancel(a).await.unwrap();
+    until(&h, a, AgentState::Idle).await;
+    assert!(!l.probes.lock().unwrap()[0].paused.load(Ordering::SeqCst));
+    let mut estados = Vec::new();
+    while let Ok(u) = rx.try_recv() {
+        if let Update::State { id, state } = u
+            && id == a
+        {
+            estados.push(state);
+        }
+    }
+    assert_eq!(
+        estados,
+        [
+            AgentState::Queued,
+            AgentState::Running,
+            AgentState::Paused,
+            AgentState::Running,
+            AgentState::Idle
+        ]
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn presupuesto_agotado_en_pausa_cancela_igual() {
+    let (h, l) = sup(vec![], 2);
+    let mut s = spec("a");
+    s.budget.max_tokens = Some(100);
+    let a = h.submit(s, "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    h.pause(a).await.unwrap();
+    // Llegan tokens que ya estaban en vuelo: se agota el presupuesto estando
+    // congelado, y la cancelación debe atenderse igual.
+    let events = l.probes.lock().unwrap()[0].events.clone();
+    let tx = events.lock().unwrap().clone().unwrap();
+    tx.send(TurnEvent::Tokens(500)).unwrap();
+    until(&h, a, AgentState::Idle).await;
+    assert!(!l.probes.lock().unwrap()[0].paused.load(Ordering::SeqCst));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn los_nombres_no_se_repiten() {
+    let (h, _l) = sup(vec![], 2);
+    let a = h.submit(spec("x"), "x").await.unwrap();
+    let b = h.submit(spec("x"), "x").await.unwrap();
+    let names: Vec<_> = h
+        .status()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.id == a || s.id == b)
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["x", "x-2"]);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn el_aviso_llega_antes_del_estado_final() {
+    let l = Arc::new(FakeLauncher {
+        script: vec![],
+        probes: Mutex::new(Vec::new()),
+        hold: None,
+        dropped: Arc::default(),
+        fail: Some("no hay binario".into()),
+        gates: Mutex::default(),
+    });
+    let h = Supervisor::spawn(
+        SupervisorConfig {
+            max_active: 1,
+            loops: LoopLimits::default(),
+            root: None,
+        },
+        l,
+    );
+    let mut rx = h.subscribe();
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    let mut aviso = false;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Update::Notice {
+                id,
+                kind: NoticeKind::Error,
+                ..
+            } if id == a => aviso = true,
+            Update::State {
+                id,
+                state: AgentState::Failed,
+            } if id == a => break,
+            _ => {}
+        }
+    }
+    assert!(
+        aviso,
+        "quien sigue el turno deja de escuchar en el estado final"
+    );
+    h.shutdown().await;
+}
+
+fn tmp(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("wari-orch-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d.canonicalize().unwrap()
+}
+
+#[tokio::test]
+async fn la_puerta_de_escritura_solo_abre_dentro_del_proyecto_y_del_turno() {
+    let dir = tmp("puerta");
+    std::fs::write(dir.join("a.txt"), "x").unwrap();
+    std::fs::create_dir_all(dir.join(".wari")).unwrap();
+    let (h, l) = sup_full(vec![], 2, None, Some(dir.clone()));
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    let gate = l.gates.lock().unwrap()[0].clone();
+    assert_eq!(
+        gate.write(&dir.join("a.txt")).await.unwrap(),
+        dir.join("a.txt")
+    );
+    // Relativa: del proyecto.
+    assert_eq!(
+        gate.write(std::path::Path::new("b.txt")).await.unwrap(),
+        dir.join("b.txt")
+    );
+    for fuera in [
+        std::path::PathBuf::from("/etc/passwd"),
+        dir.join("../fuera.txt"),
+        dir.join(".wari/config.json"),
+    ] {
+        assert!(gate.write(&fuera).await.is_err(), "{}", fuera.display());
+    }
+    // Symlink dentro del proyecto que apunta fuera: no.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc", dir.join("etc")).unwrap();
+        assert!(gate.write(&dir.join("etc/passwd")).await.is_err());
+    }
+    // Sin turno en curso, la puerta está cerrada.
+    l.probes.lock().unwrap()[0].release.notify_one();
+    until(&h, a, AgentState::Idle).await;
+    assert!(gate.write(&dir.join("a.txt")).await.is_err());
+    h.stop(a).await.unwrap();
+    assert!(gate.write(&dir.join("a.txt")).await.is_err());
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn si_falla_el_checkpoint_no_queda_reclamado() {
+    let dir = tmp("reclamo");
+    std::fs::create_dir_all(dir.join("x")).unwrap();
+    let (h, l) = sup_full(vec![], 2, None, Some(dir.clone()));
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    let b = h.submit(spec("b"), "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    until(&h, b, AgentState::Running).await;
+    let (ga, gb) = {
+        let g = l.gates.lock().unwrap();
+        (g[0].clone(), g[1].clone())
+    };
+    // `x` es una carpeta: el checkpoint falla y a no debe quedarse con ella.
+    assert!(ga.write(&dir.join("x")).await.is_err());
+    std::fs::remove_dir(dir.join("x")).unwrap();
+    gb.write(&dir.join("x")).await.unwrap();
+    assert_eq!(state_of(&h, b).await, AgentState::Running, "sin choque");
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
 }

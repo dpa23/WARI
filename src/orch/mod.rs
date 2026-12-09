@@ -54,6 +54,9 @@ pub enum TurnEvent {
     },
     /// Tokens consumidos desde el último evento (entrada + salida).
     Tokens(u64),
+    /// Algo para mostrar tal cual (JSON del protocolo del agente: llamadas a
+    /// herramientas, diffs, planes). El supervisor no lo interpreta.
+    Display(serde_json::Value),
 }
 
 /// Cómo terminó un turno.

@@ -4,18 +4,19 @@
 
 pub mod commands;
 pub mod echo;
+mod pipeline_run;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    RequestPermissionRequest, RequestPermissionResponse, SessionNotification, SessionUpdate,
-    StopReason, TextContent,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Implementation,
+    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, RequestPermissionRequest, RequestPermissionResponse, SessionId,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallId,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 use tokio::sync::broadcast::error::RecvError;
@@ -28,25 +29,65 @@ use crate::orch::{
 };
 use commands::Command;
 
+/// Cómo terminó el turno que se siguió en el chat.
+struct Outcome {
+    stop: StopReason,
+    /// El turno se completó (no falló, no se canceló, no se negó).
+    ok: bool,
+    /// Texto del agente en ese turno.
+    text: String,
+}
+
 #[derive(Default)]
 struct Sess {
+    /// Número de la sesión: entra en el nombre de sus agentes.
+    no: u32,
+    /// Agente de cada perfil en esta sesión (el que atiende `@perfil`).
     agents: HashMap<String, AgentId>,
+    /// Perfil del último `@agente`: recibe los mensajes sin `@`.
     last: Option<String>,
+    /// Agente cuyo turno sigue el chat: a él va `session/cancel`.
     active: Option<AgentId>,
+    /// Hay un turno de chat en curso (`@agente` o pipeline).
+    busy: bool,
+    /// Zed canceló el turno en curso, quizá antes de que el agente tuviera id.
+    cancelled: bool,
 }
 
 #[derive(Default)]
 struct State {
     next_session: u32,
-    sessions: HashMap<String, (u32, Sess)>,
-    /// Sesión norte que habla con cada agente: a ella van sus permisos.
-    routes: HashMap<AgentId, String>,
+    sessions: HashMap<String, Sess>,
+    /// Sesión de Zed de cada agente, por nombre: a ella van sus permisos. Se
+    /// registra antes de lanzarlo, así que su primer permiso ya tiene destino.
+    routes: HashMap<String, String>,
+    /// Nombres de agente usados en esta ejecución (propiedad y checkpoints
+    /// van por nombre: no se reutilizan).
+    names: HashSet<String>,
+}
+
+/// Turno de chat en curso en una sesión; al soltarse la deja libre.
+struct Busy {
+    state: Arc<Mutex<State>>,
+    key: String,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = st.sessions.get_mut(&self.key) {
+            s.busy = false;
+            s.cancelled = false;
+            s.active = None;
+        }
+    }
 }
 
 /// El agente de WARI hacia Zed.
 #[derive(Clone)]
 pub struct North {
     handle: Handle,
+    root: PathBuf,
     config: Arc<Config>,
     state: Arc<Mutex<State>>,
     conn: Arc<OnceLock<ConnectionTo<Client>>>,
@@ -64,12 +105,13 @@ impl North {
             Permissions::Deny => PermissionPolicy::Deny,
             Permissions::Forward => {
                 let (state, conn) = (state.clone(), conn.clone());
-                PermissionPolicy::Forward(Arc::new(move |id, req| {
+                PermissionPolicy::Forward(Arc::new(move |id, name, req| {
                     let (state, conn) = (state.clone(), conn.clone());
-                    Box::pin(forward_permission(state, conn, id, req))
+                    Box::pin(forward_permission(state, conn, id, name, req))
                 }))
             }
         };
+        let project = root.clone();
         let launcher = Arc::new(SouthLauncher {
             registry: config.registry(),
             guard,
@@ -86,6 +128,7 @@ impl North {
         );
         North {
             handle,
+            root: project,
             config: Arc::new(config),
             state,
             conn,
@@ -112,7 +155,8 @@ impl North {
                     let _ = n_init.conn.set(cx);
                     responder.respond(
                         InitializeResponse::new(req.protocol_version.min(ProtocolVersion::V1))
-                            .agent_capabilities(AgentCapabilities::new()),
+                            .agent_capabilities(AgentCapabilities::new())
+                            .agent_info(Implementation::new("wari", env!("CARGO_PKG_VERSION"))),
                     )
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -121,22 +165,31 @@ impl North {
                 async move |_req: NewSessionRequest, responder, _cx| {
                     let mut st = n_new.state.lock().expect("estado");
                     st.next_session += 1;
-                    let n = st.next_session;
-                    let id = format!("wari-{n}");
-                    st.sessions.insert(id.clone(), (n, Sess::default()));
+                    let no = st.next_session;
+                    let id = format!("wari-{no}");
+                    st.sessions.insert(
+                        id.clone(),
+                        Sess {
+                            no,
+                            ..Sess::default()
+                        },
+                    );
                     responder.respond(NewSessionResponse::new(id))
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_notification(
                 async move |n: CancelNotification, _cx| {
-                    let active = n_cancel
-                        .state
-                        .lock()
-                        .expect("estado")
-                        .sessions
-                        .get(&*n.session_id.0)
-                        .and_then(|(_, s)| s.active);
+                    let active = {
+                        let mut st = n_cancel.state.lock().expect("estado");
+                        match st.sessions.get_mut(&*n.session_id.0) {
+                            Some(s) if s.busy => {
+                                s.cancelled = true;
+                                s.active
+                            }
+                            _ => None,
+                        }
+                    };
                     if let Some(id) = active {
                         let _ = n_cancel.handle.cancel(id).await;
                     }
@@ -148,9 +201,25 @@ impl North {
                 async move |req: PromptRequest, responder, cx: ConnectionTo<Client>| {
                     let _ = n_prompt.conn.set(cx.clone());
                     let n = n_prompt.clone();
+                    let key = req.session_id.0.to_string();
+                    let cmd = commands::parse(&prompt_text(&req));
+                    // Se marca aquí, en el bucle de despacho: un `session/cancel`
+                    // posterior ya encuentra el turno.
+                    let turn = cmd.is_turn().then(|| n.begin(&key));
                     let cx2 = cx.clone();
                     cx.spawn(async move {
-                        let stop = n.prompt(&cx2, req).await;
+                        let stop = match turn {
+                            Some(Err(msg)) => {
+                                send_text(&cx2, &req.session_id, msg.to_string());
+                                StopReason::EndTurn
+                            }
+                            Some(Ok(busy)) => {
+                                let stop = n.prompt(&cx2, &req.session_id, &key, cmd).await;
+                                drop(busy);
+                                stop
+                            }
+                            None => n.prompt(&cx2, &req.session_id, &key, cmd).await,
+                        };
                         responder.respond(PromptResponse::new(stop))
                     })
                 },
@@ -162,23 +231,32 @@ impl North {
         r
     }
 
-    async fn prompt(&self, cx: &ConnectionTo<Client>, req: PromptRequest) -> StopReason {
-        let sid = req.session_id.clone();
-        let key = sid.0.to_string();
-        let input: String = req
-            .prompt
-            .iter()
-            .filter_map(|b| {
-                if let ContentBlock::Text(t) = b {
-                    Some(t.text.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let say = |s: String| send_text(cx, &sid, s);
-        match commands::parse(&input) {
+    /// Ocupa la sesión para un turno de chat.
+    fn begin(&self, key: &str) -> Result<Busy, &'static str> {
+        let mut st = self.state.lock().expect("estado");
+        let s = st.sessions.get_mut(key).ok_or("Sesión desconocida.")?;
+        if s.busy {
+            return Err(
+                "Ya hay un turno en curso en esta sesión: espera a que termine o cancélalo.",
+            );
+        }
+        s.busy = true;
+        s.cancelled = false;
+        Ok(Busy {
+            state: self.state.clone(),
+            key: key.to_string(),
+        })
+    }
+
+    async fn prompt(
+        &self,
+        cx: &ConnectionTo<Client>,
+        sid: &SessionId,
+        key: &str,
+        cmd: Command,
+    ) -> StopReason {
+        let say = |s: String| send_text(cx, sid, s);
+        match cmd {
             Command::Help => say(commands::HELP.to_string()),
             Command::Invalid(m) => say(m),
             Command::Agents => say(self.agents_text()),
@@ -186,7 +264,41 @@ impl North {
             Command::Pause(n) => say(report(self.handle.pause(AgentId(n)).await, "pausado", n)),
             Command::Resume(n) => say(report(self.handle.resume(AgentId(n)).await, "reanudado", n)),
             Command::Stop(n) => say(report(self.handle.stop(AgentId(n)).await, "terminado", n)),
-            Command::Route { agent, text } => return self.route(cx, &sid, &key, agent, text).await,
+            Command::Diff(n, turn) => say(match self.handle.diff(AgentId(n), turn).await {
+                Ok((t, files)) if files.is_empty() => {
+                    format!("Agente #{n}, turno {t}: sin cambios.")
+                }
+                Ok((t, files)) => {
+                    let mut out = format!("Agente #{n}, turno {t}:\n");
+                    for f in files {
+                        out += &format!(
+                            "- `{}` {:?} ({} → {} bytes)\n",
+                            f.path,
+                            f.kind,
+                            size(f.prev_size),
+                            size(f.current_size)
+                        );
+                    }
+                    out
+                }
+                Err(e) => format!("Agente #{n}: {e}"),
+            }),
+            Command::Revert { agent, turn, force } => say(
+                match self.handle.revert(AgentId(agent), turn, force).await {
+                    Ok((t, files)) => {
+                        let mut out = format!("Agente #{agent}, turno {t} revertido:\n");
+                        for f in files {
+                            out += &format!("- `{}` {:?}\n", f.path, f.action);
+                        }
+                        out
+                    }
+                    Err(e) => format!("Agente #{agent}: no se revirtió: {e}"),
+                },
+            ),
+            Command::Pipeline { name, input } => {
+                return self.run_pipeline(cx, sid, key, name, input).await;
+            }
+            Command::Route { agent, text } => return self.route(cx, sid, key, agent, text).await,
         }
         StopReason::EndTurn
     }
@@ -240,24 +352,24 @@ impl North {
     async fn route(
         &self,
         cx: &ConnectionTo<Client>,
-        sid: &agent_client_protocol::v1::schema::SessionId,
+        sid: &SessionId,
         key: &str,
         agent: Option<String>,
         text: String,
     ) -> StopReason {
         let reg = self.config.registry();
-        let (name, existing, session_no) = {
+        let (profile, existing, no) = {
             let mut st = self.state.lock().expect("estado");
-            let Some((no, sess)) = st.sessions.get_mut(key) else {
+            let Some(sess) = st.sessions.get_mut(key) else {
                 drop(st);
-                send_text(cx, sid, "sesión desconocida".into());
+                send_text(cx, sid, "Sesión desconocida.".into());
                 return StopReason::EndTurn;
             };
-            let name = agent
+            let profile = agent
                 .or_else(|| sess.last.clone())
                 .or_else(|| self.config.default_agent.clone())
                 .or_else(|| reg.installed().first().map(|p| p.name.clone()));
-            let Some(name) = name else {
+            let Some(profile) = profile else {
                 drop(st);
                 send_text(
                     cx,
@@ -266,100 +378,177 @@ impl North {
                 );
                 return StopReason::EndTurn;
             };
-            sess.last = Some(name.clone());
-            (name.clone(), sess.agents.get(&name).copied(), *no)
+            if reg.get(&profile).is_some() {
+                sess.last = Some(profile.clone());
+            }
+            (profile.clone(), sess.agents.get(&profile).copied(), sess.no)
         };
-        if reg.get(&name).is_none() {
+        if reg.get(&profile).is_none() {
             let known: Vec<_> = reg.names().map(String::from).collect();
             send_text(
                 cx,
                 sid,
-                format!("No conozco a «{name}». Perfiles: {}", known.join(", ")),
+                format!("No conozco a «{profile}». Perfiles: {}", known.join(", ")),
             );
             return StopReason::EndTurn;
         }
         if text.is_empty() {
-            send_text(cx, sid, format!("¿Qué le digo a @{name}?"));
+            send_text(cx, sid, format!("¿Qué le digo a @{profile}?"));
             return StopReason::EndTurn;
         }
         let mut rx = self.handle.subscribe();
-        let id = match existing {
-            Some(id) => match self.handle.prompt(id, text).await {
-                Ok(()) => id,
+        let mut id = None;
+        if let Some(old) = existing {
+            match self.handle.prompt(old, text.clone()).await {
+                Ok(()) => id = Some(old),
+                // Parado o caído: se sustituye por uno nuevo.
+                Err(OrchError::State(AgentState::Stopped)) => {}
+                Err(OrchError::State(AgentState::Failed)) => {
+                    let _ = self.handle.stop(old).await;
+                }
                 Err(e) => {
-                    send_text(cx, sid, format!("@{name} no puede recibir otro turno: {e}"));
+                    send_text(
+                        cx,
+                        sid,
+                        format!("@{profile} no puede recibir otro turno: {e}"),
+                    );
                     return StopReason::EndTurn;
                 }
-            },
+            }
+        }
+        let id = match id {
+            Some(id) => id,
             None => {
                 let spec = AgentSpec {
-                    name: format!("{name}.{session_no}"),
-                    profile: name.clone(),
+                    name: self.reserve(key, &format!("{profile}.{no}")),
+                    profile: profile.clone(),
                     can_edit: true,
                     budget: self.config.budget.budget(),
                 };
                 match self.handle.submit(spec, text).await {
                     Ok(id) => id,
                     Err(e) => {
-                        send_text(cx, sid, format!("no se pudo iniciar @{name}: {e}"));
+                        send_text(cx, sid, format!("No se pudo iniciar @{profile}: {e}"));
                         return StopReason::EndTurn;
                     }
                 }
             }
         };
-        {
-            let mut st = self.state.lock().expect("estado");
-            st.routes.insert(id, key.to_string());
-            if let Some((_, s)) = st.sessions.get_mut(key) {
-                s.agents.insert(name.clone(), id);
-                s.active = Some(id);
-            }
+        if let Some(s) = self.state.lock().expect("estado").sessions.get_mut(key) {
+            s.agents.insert(profile.clone(), id);
         }
-        let stop = self.stream(cx, sid, &mut rx, id, &name).await;
-        if let Some((_, s)) = self.state.lock().expect("estado").sessions.get_mut(key) {
+        if !self.activate(key, id) {
+            let _ = self.handle.cancel(id).await;
+        }
+        let out = self.stream(cx, sid, &mut rx, id, &profile).await;
+        self.deactivate(key);
+        if self.cancelled(key) {
+            StopReason::Cancelled
+        } else {
+            out.stop
+        }
+    }
+
+    /// Reserva un nombre de agente libre (`opencode.1`, `opencode.1-2`, …) y
+    /// envía a la sesión `key` los permisos que pida.
+    fn reserve(&self, key: &str, base: &str) -> String {
+        let mut st = self.state.lock().expect("estado");
+        let mut name = base.to_string();
+        let mut k = 2;
+        while st.names.contains(&name) {
+            name = format!("{base}-{k}");
+            k += 1;
+        }
+        st.names.insert(name.clone());
+        st.routes.insert(name.clone(), key.to_string());
+        name
+    }
+
+    /// El chat de la sesión sigue a `id`. `false` si Zed ya canceló el turno.
+    fn activate(&self, key: &str, id: AgentId) -> bool {
+        let mut st = self.state.lock().expect("estado");
+        match st.sessions.get_mut(key) {
+            Some(s) => {
+                s.active = Some(id);
+                !s.cancelled
+            }
+            None => false,
+        }
+    }
+
+    fn deactivate(&self, key: &str) {
+        if let Some(s) = self.state.lock().expect("estado").sessions.get_mut(key) {
             s.active = None;
         }
-        stop
+    }
+
+    fn cancelled(&self, key: &str) -> bool {
+        self.state
+            .lock()
+            .expect("estado")
+            .sessions
+            .get(key)
+            .is_some_and(|s| s.cancelled)
     }
 
     /// Reenvía a Zed lo que hace el agente hasta que termina su turno.
     async fn stream(
         &self,
         cx: &ConnectionTo<Client>,
-        sid: &agent_client_protocol::v1::schema::SessionId,
+        sid: &SessionId,
         rx: &mut tokio::sync::broadcast::Receiver<Update>,
         id: AgentId,
         name: &str,
-    ) -> StopReason {
+    ) -> Outcome {
         let mut started = false;
         let mut saw_running = false;
+        let mut text = String::new();
+        let out = |stop, ok, text| Outcome { stop, ok, text };
         loop {
             let u = match rx.recv().await {
                 Ok(u) => u,
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => return StopReason::Cancelled,
+                Err(RecvError::Lagged(n)) => {
+                    // Se perdieron eventos; si entre ellos estaba el final del
+                    // turno, no volverá a llegar.
+                    send_text(cx, sid, format!("\n\n_(se perdieron {n} eventos)_\n\n"));
+                    let state = self
+                        .handle
+                        .status()
+                        .await
+                        .ok()
+                        .and_then(|v| v.into_iter().find(|s| s.id == id))
+                        .map(|s| s.state);
+                    match state {
+                        Some(AgentState::Running | AgentState::Paused | AgentState::Queued) => {
+                            continue;
+                        }
+                        _ => return out(StopReason::EndTurn, false, text),
+                    }
+                }
+                Err(RecvError::Closed) => return out(StopReason::Cancelled, false, text),
             };
             match u {
-                Update::Event {
-                    id: i,
-                    event: TurnEvent::Text(t),
-                } if i == id => {
-                    if !started {
-                        started = true;
-                        send_text(cx, sid, format!("**@{name}** "));
+                Update::Event { id: i, event } if i == id => match event {
+                    TurnEvent::Text(t) => {
+                        if !started {
+                            started = true;
+                            send_text(cx, sid, format!("**@{name}** "));
+                        }
+                        text.push_str(&t);
+                        send_text(cx, sid, t);
                     }
-                    send_text(cx, sid, t);
-                }
-                Update::Event {
-                    id: i,
-                    event: TurnEvent::Thought(t),
-                } if i == id => {
-                    send_chunk(
+                    TurnEvent::Thought(t) => send_chunk(
                         cx,
                         sid,
                         SessionUpdate::AgentThoughtChunk(ContentChunk::new(text_block(t))),
-                    );
-                }
+                    ),
+                    TurnEvent::Display(v) => {
+                        if let Ok(u) = serde_json::from_value::<SessionUpdate>(v) {
+                            send_chunk(cx, sid, retag(u, id));
+                        }
+                    }
+                    _ => {}
+                },
                 Update::Notice { id: i, text, .. } if i == id => {
                     send_text(cx, sid, format!("\n\n⚠ {text}\n\n"))
                 }
@@ -369,24 +558,61 @@ impl North {
                         send_text(cx, sid, "\n\n_▶ reanudado_\n\n".into())
                     }
                     AgentState::Running => saw_running = true,
-                    AgentState::Failed | AgentState::Stopped => return StopReason::Cancelled,
-                    AgentState::Idle if !saw_running => return StopReason::EndTurn,
+                    // El motivo ya llegó como aviso.
+                    AgentState::Failed => return out(StopReason::EndTurn, false, text),
+                    AgentState::Stopped => return out(StopReason::Cancelled, false, text),
+                    AgentState::Idle if !saw_running => {
+                        return out(StopReason::EndTurn, false, text);
+                    }
                     _ => {}
                 },
                 Update::TurnEnded { id: i, end } if i == id => {
                     return match end {
-                        TurnEnd::Completed => StopReason::EndTurn,
-                        TurnEnd::Cancelled => StopReason::Cancelled,
-                        TurnEnd::Failed(e) => {
-                            send_text(cx, sid, format!("\n\n⚠ {e}\n"));
-                            StopReason::EndTurn
-                        }
+                        TurnEnd::Completed => out(StopReason::EndTurn, true, text),
+                        TurnEnd::Cancelled => out(StopReason::Cancelled, false, text),
+                        TurnEnd::Failed(_) => out(StopReason::EndTurn, false, text),
                     };
                 }
                 _ => {}
             }
         }
     }
+}
+
+/// Texto del prompt (los bloques que no son texto se ignoran).
+fn prompt_text(req: &PromptRequest) -> String {
+    req.prompt
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Id de llamada a herramienta único en la sesión de Zed: dos hijos pueden
+/// usar los mismos.
+fn tag(id: AgentId, call: &ToolCallId) -> ToolCallId {
+    ToolCallId::from(format!("a{}-{}", id.0, call.0))
+}
+
+fn retag(u: SessionUpdate, id: AgentId) -> SessionUpdate {
+    match u {
+        SessionUpdate::ToolCall(mut tc) => {
+            tc.tool_call_id = tag(id, &tc.tool_call_id);
+            SessionUpdate::ToolCall(tc)
+        }
+        SessionUpdate::ToolCallUpdate(mut t) => {
+            t.tool_call_id = tag(id, &t.tool_call_id);
+            SessionUpdate::ToolCallUpdate(t)
+        }
+        other => other,
+    }
+}
+
+fn size(s: Option<u64>) -> String {
+    s.map_or_else(|| "—".to_string(), |b| b.to_string())
 }
 
 fn join_or(v: &[String], empty: &str) -> String {
@@ -408,19 +634,11 @@ fn text_block(s: String) -> ContentBlock {
     ContentBlock::Text(TextContent::new(s))
 }
 
-fn send_chunk(
-    cx: &ConnectionTo<Client>,
-    sid: &agent_client_protocol::v1::schema::SessionId,
-    u: SessionUpdate,
-) {
+fn send_chunk(cx: &ConnectionTo<Client>, sid: &SessionId, u: SessionUpdate) {
     let _ = cx.send_notification(SessionNotification::new(sid.clone(), u));
 }
 
-fn send_text(
-    cx: &ConnectionTo<Client>,
-    sid: &agent_client_protocol::v1::schema::SessionId,
-    s: String,
-) {
+fn send_text(cx: &ConnectionTo<Client>, sid: &SessionId, s: String) {
     send_chunk(
         cx,
         sid,
@@ -428,22 +646,25 @@ fn send_text(
     );
 }
 
-/// Pasa a Zed el permiso que pide un agente hijo, con la sesión de Zed correcta.
+/// Pasa a Zed el permiso que pide un agente hijo, en la sesión de Zed que lo
+/// lanzó.
 async fn forward_permission(
     state: Arc<Mutex<State>>,
     conn: Arc<OnceLock<ConnectionTo<Client>>>,
     id: AgentId,
+    name: String,
     mut req: RequestPermissionRequest,
 ) -> RequestPermissionResponse {
     use agent_client_protocol::v1::schema::RequestPermissionOutcome;
     let cancelled = || RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled);
-    let Some(session) = state.lock().expect("estado").routes.get(&id).cloned() else {
+    let Some(session) = state.lock().expect("estado").routes.get(&name).cloned() else {
         return cancelled();
     };
     let Some(conn) = conn.get() else {
         return cancelled();
     };
     req.session_id = session.into();
+    req.tool_call.tool_call_id = tag(id, &req.tool_call.tool_call_id);
     match conn.send_request(req).block_task().await {
         Ok(r) => r,
         Err(_) => cancelled(),

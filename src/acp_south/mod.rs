@@ -10,6 +10,7 @@ pub mod registry;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -95,6 +96,9 @@ fn last_lines(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join(" | ")
 }
 
+/// Tiempo máximo para que un hijo complete `initialize` y `session/new`.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Lanza agentes hijos según el registro de perfiles.
 pub struct SouthLauncher {
     pub registry: Registry,
@@ -117,6 +121,7 @@ impl Launcher for SouthLauncher {
         let permissions = self.permissions.clone();
         let guard = self.guard.clone();
         let profile_name = spec.profile.clone();
+        let name = spec.name.clone();
         Box::pin(async move {
             let profile = profile.ok_or_else(|| format!("perfil desconocido: {profile_name}"))?;
             let mut pspec = profile.spec(Some(cwd.clone()));
@@ -137,12 +142,32 @@ impl Launcher for SouthLauncher {
             let pipes = Pipes { stdin, stdout };
             let ctx = SessionCtx {
                 id,
+                name,
                 cwd,
                 gate,
                 permissions,
             };
             tokio::spawn(run_session(ctx, pipes, rx, ready_tx));
-            match ready_rx.await {
+            // Si este futuro se suelta (el supervisor abortó el lanzamiento),
+            // `process` se suelta con él y su `Drop` mata al grupo.
+            let ready = match tokio::time::timeout(LAUNCH_TIMEOUT, ready_rx).await {
+                Ok(r) => r,
+                Err(_) => {
+                    let tail = process.stderr_tail();
+                    process.kill().await;
+                    return Err(format!(
+                        "{} no completó el arranque ACP en {} s{}",
+                        profile.program,
+                        LAUNCH_TIMEOUT.as_secs(),
+                        if tail.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", last_lines(tail.trim(), 3))
+                        }
+                    ));
+                }
+            };
+            match ready {
                 Ok(Ok(())) => Ok(Arc::new(AcpDriver { process, orders }) as Arc<dyn Driver>),
                 Ok(Err(e)) => {
                     let tail = process.stderr_tail();
@@ -181,6 +206,7 @@ struct Pipes {
 /// Lo que la sesión necesita saber del agente y de su supervisor.
 struct SessionCtx {
     id: AgentId,
+    name: String,
     cwd: PathBuf,
     gate: Gate,
     permissions: PermissionPolicy,
@@ -194,16 +220,18 @@ async fn run_session(
 ) {
     let SessionCtx {
         id,
+        name,
         cwd,
         gate,
         permissions,
     } = ctx;
     let Pipes { stdin, stdout } = pipes;
     let slot: TurnSlot = Arc::default();
-    let usage = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (slot_n, usage_n) = (slot.clone(), usage.clone());
+    let meter = Arc::new(broker::TokenMeter::default());
+    let (slot_n, meter_n) = (slot.clone(), meter.clone());
     let write_gate = gate.clone();
     let root = cwd.clone();
+    let read_root = cwd.clone();
     let mut ready = Some(ready);
 
     let result = Client
@@ -212,7 +240,7 @@ async fn run_session(
         .on_receive_notification(
             async move |n: SessionNotification, _cx| {
                 if let Some(tx) = slot_n.lock().expect("slot").as_ref() {
-                    for ev in broker::events_from_update(&n.update, &usage_n) {
+                    for ev in broker::events_from_update(&n.update, &meter_n) {
                         let _ = tx.send(ev);
                     }
                 }
@@ -221,26 +249,38 @@ async fn run_session(
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
-            async move |req: RequestPermissionRequest, responder, _cx| {
-                responder.respond(permissions.decide(id, &req).await)
+            async move |req: RequestPermissionRequest, responder, cx| {
+                // Fuera del bucle de despacho: la respuesta puede tardar (Zed
+                // espera al usuario) y mientras tanto el hijo sigue hablando.
+                let (permissions, name) = (permissions.clone(), name.clone());
+                cx.spawn(async move { responder.respond(permissions.decide(id, &name, &req).await) })
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: ReadTextFileRequest, responder, _cx| {
-                match broker::read_text_file(&req) {
-                    Ok(content) => responder.respond(ReadTextFileResponse::new(content)),
-                    Err(e) => responder.respond_with_error(e),
-                }
+            async move |req: ReadTextFileRequest, responder, cx| {
+                let root = read_root.clone();
+                cx.spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || broker::read_text_file(&root, &req))
+                        .await
+                        .unwrap_or_else(|e| Err(broker::internal(e.to_string())));
+                    match r {
+                        Ok(content) => responder.respond(ReadTextFileResponse::new(content)),
+                        Err(e) => responder.respond_with_error(e),
+                    }
+                })
             },
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: WriteTextFileRequest, responder, _cx| {
-                match broker::write_text_file(&write_gate, &root, &req).await {
-                    Ok(()) => responder.respond(WriteTextFileResponse::new()),
-                    Err(e) => responder.respond_with_error(e),
-                }
+            async move |req: WriteTextFileRequest, responder, cx| {
+                let (gate, root) = (write_gate.clone(), root.clone());
+                cx.spawn(async move {
+                    match broker::write_text_file(&gate, &root, &req).await {
+                        Ok(()) => responder.respond(WriteTextFileResponse::new()),
+                        Err(e) => responder.respond_with_error(e),
+                    }
+                })
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -267,6 +307,7 @@ async fn run_session(
                             let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
                         }
                         Order::Prompt { text, events, done } => {
+                            let turn_events = events.clone();
                             *slot.lock().expect("slot") = Some(events);
                             let req = PromptRequest::new(
                                 session_id.clone(),
@@ -277,10 +318,16 @@ async fn run_session(
                             let end = loop {
                                 tokio::select! {
                                     r = &mut pending => break match r {
-                                        Ok(resp) => match resp.stop_reason {
-                                            StopReason::Cancelled => TurnEnd::Cancelled,
-                                            _ => TurnEnd::Completed,
-                                        },
+                                        Ok(resp) => {
+                                            // Total de la sesión, si el agente lo da.
+                                            if let Some(n) = resp.usage.as_ref().and_then(|u| meter.on_session_total(u.total_tokens)) {
+                                                let _ = turn_events.send(TurnEvent::Tokens(n));
+                                            }
+                                            match resp.stop_reason {
+                                                StopReason::Cancelled => TurnEnd::Cancelled,
+                                                _ => TurnEnd::Completed,
+                                            }
+                                        }
                                         Err(e) => TurnEnd::Failed(e.to_string()),
                                     },
                                     Some(o) = orders.recv() => {
