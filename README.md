@@ -76,7 +76,10 @@ Cuando un agente se pausa (por un bucle, un choque o `/wari pause`), Zed pregunt
 
 ## Configuración
 
-Todo es opcional. Va en `.wari/config.json`, en la raíz del proyecto:
+Todo es opcional. Hay dos niveles:
+
+- **Usuario (`~/.config/wari/config.json`, o la ruta en `$WARI_CONFIG`):** de confianza; admite todos los campos, incluidos `agents` y `permissions: "allow"`.
+- **Proyecto (`.wari/config.json` en la raíz):** puede venir en un repositorio ajeno, así que solo admite opciones seguras (`max_active`, `default_agent`, `snapshots`, `budget` sin superar el del usuario y endurecer `permissions` a `"deny"`). Si intenta definir `agents` o relajar `permissions`, WARI lo ignora y avisa en el chat.
 
 ```json
 {
@@ -93,10 +96,10 @@ Todo es opcional. Va en `.wari/config.json`, en la raíz del proyecto:
 |---|---|---|
 | `max_active` | `2` | Agentes trabajando a la vez. |
 | `default_agent` | el primero instalado | Agente para el texto sin `@` en una sesión nueva. |
-| `permissions` | `forward` | Permisos de los agentes: `forward` (se preguntan en Zed), `allow` (se aceptan) o `deny` (se rechazan). |
+| `permissions` | `forward` | Permisos de los agentes: `forward` (se preguntan en Zed), `allow` (solo en configuración de usuario) o `deny` (se rechazan). |
 | `snapshots` | `true` | Instantánea git al empezar cada turno. |
 | `budget` | sin límites | Topes por agente: turnos, tokens y segundos de trabajo. |
-| `agents` | — | Perfiles extra o que reemplazan a los integrados (`opencode`, `agy`, `claude`, `codex`). |
+| `agents` | — | Perfiles extra o que reemplazan a los integrados (`opencode`, `agy`, `claude`, `codex`); solo en configuración de usuario. |
 
 ### Pipelines
 

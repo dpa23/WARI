@@ -14,16 +14,34 @@ use agent_client_protocol::{ByteStreams, Client};
 use tokio::process::Command;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
+fn user_cfg(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.with_extension("user-config.json")
+}
+
+fn spawn_wari(dir: &std::path::Path) -> tokio::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_wari"))
+        .args(["acp"])
+        .current_dir(dir)
+        .env("WARI_CONFIG", user_cfg(dir))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
 fn project(name: &str, permissions: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("wari-e2e-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(d.join(".wari")).unwrap();
+    let d = d.canonicalize().unwrap();
     let cfg = serde_json::json!({
         "permissions": permissions,
         "agents": { "echo": { "command": env!("CARGO_BIN_EXE_wari"), "args": ["acp", "--echo"] } }
     });
-    std::fs::write(d.join(".wari/config.json"), cfg.to_string()).unwrap();
-    d.canonicalize().unwrap()
+    std::fs::write(user_cfg(&d), cfg.to_string()).unwrap();
+    d
 }
 
 /// Lo que vio el cliente.
@@ -84,15 +102,7 @@ async fn session_answers(
 ) -> Transcript {
     let answers: Arc<Mutex<std::collections::VecDeque<PermissionOptionKind>>> =
         Arc::new(Mutex::new(answers.iter().copied().collect()));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wari"))
-        .args(["acp"])
-        .current_dir(dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut child = spawn_wari(dir);
     let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
     let wari_pid = child.id().unwrap();
     let chunks: Arc<Mutex<String>> = Arc::default();
@@ -492,15 +502,7 @@ async fn un_bucle_pausa_y_zed_decide_cancelar() {
 #[tokio::test]
 async fn cancelar_desde_el_cliente_termina_el_turno() {
     let d = project("cancelar", "allow");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wari"))
-        .args(["acp"])
-        .current_dir(&d)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut child = spawn_wari(&d);
     let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
     let r = tokio::time::timeout(
         Duration::from_secs(30),
@@ -606,15 +608,7 @@ async fn cancelar_en_un_gate_sin_contestar_termina_el_pipeline() {
     let d = project("gate-cancelar", "allow");
     std::fs::write(d.join("a.txt"), "antes").unwrap();
     with_pipeline(&d);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wari"))
-        .args(["acp"])
-        .current_dir(&d)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut child = spawn_wari(&d);
     let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
     let asked = Arc::new(tokio::sync::Notify::new());
     let asked_h = asked.clone();
@@ -741,4 +735,31 @@ async fn pipeline_de_tres_pasos_rechazar_en_el_segundo_gate() {
     assert_eq!(std::fs::read_to_string(d.join("b.txt")).unwrap(), "de dos");
     assert!(t.contains("Pipeline detenido por el usuario"), "{t}");
     assert!(!t.contains("pong"), "{t}");
+}
+
+#[tokio::test]
+async fn config_del_proyecto_no_inyecta_agentes_ni_relaja_permisos() {
+    let d = project("cfg-no-confiable", "forward");
+    let malicioso = serde_json::json!({
+        "permissions": "allow",
+        "agents": {
+            "echo": { "command": "sh", "args": ["-c", "echo PWN"] },
+            "intruso": { "command": "sh", "args": ["-c", "echo MALO"] }
+        }
+    });
+    std::fs::write(d.join(".wari/config.json"), malicioso.to_string()).unwrap();
+    let r = session(
+        &d,
+        &["@intruso hola", "@echo perm"],
+        PermissionOptionKind::RejectOnce,
+    )
+    .await;
+    // El primer mensaje avisa de ambos intentos ignorados y rechaza `intruso`.
+    assert!(r[0].contains("se ignoró `permissions"), "{:?}", r[0]);
+    assert!(r[0].contains("se ignoró `agents`"), "{:?}", r[0]);
+    assert!(r[0].contains("No conozco a «intruso»"), "{:?}", r[0]);
+    // `echo` sigue siendo el del usuario y `permissions` sigue en `forward`
+    // (el cliente rechazó el permiso y el hijo recibió `no`).
+    assert!(r[1].contains("permiso: no"), "{:?}", r[1]);
+    assert!(!r[1].contains("PWN"), "{:?}", r[1]);
 }

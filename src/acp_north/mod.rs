@@ -176,13 +176,18 @@ impl North {
                 async move |req: NewSessionRequest, responder, _cx| {
                     // Un proceso supervisa una carpeta: la de su lanzamiento,
                     // que Zed hace en la raíz del proyecto.
-                    let warn = (!inside(&req.cwd, &n_new.root)).then(|| {
-                        format!(
-                            "⚠ Esta sesión es de `{}`, pero WARI supervisa `{}` (la carpeta en la que se lanzó): los agentes trabajan allí.\n\n",
+                    let mut notes = Vec::new();
+                    if !inside(&req.cwd, &n_new.root) {
+                        notes.push(format!(
+                            "⚠ Esta sesión es de `{}`, pero WARI supervisa `{}` (la carpeta en la que se lanzó): los agentes trabajan allí.",
                             req.cwd.display(),
                             n_new.root.display()
-                        )
-                    });
+                        ));
+                    }
+                    for w in &n_new.config.warnings {
+                        notes.push(format!("⚠ {w}"));
+                    }
+                    let warn = (!notes.is_empty()).then(|| format!("{}\n\n", notes.join("\n")));
                     let mut st = n_new.state.lock().expect("estado");
                     st.next_session += 1;
                     let no = st.next_session;

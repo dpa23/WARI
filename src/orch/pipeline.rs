@@ -113,6 +113,8 @@ impl Pipeline {
 
     /// Carga `.wari/pipeline.json` (sin nombre) o `.wari/pipelines/<nombre>.json`.
     pub fn load(root: &Path, name: Option<&str>) -> Result<Self, PipelineError> {
+        use std::io::Read;
+        const MAX_PIPELINE_BYTES: u64 = 1024 * 1024;
         let path = match name {
             None => root.join(".wari/pipeline.json"),
             Some(n) => {
@@ -130,8 +132,36 @@ impl Pipeline {
             }
         };
         let shown = path.display().to_string();
-        let s =
-            std::fs::read_to_string(&path).map_err(|e| PipelineError::Read(shown.clone(), e))?;
+        let canon_root = root
+            .canonicalize()
+            .map_err(|e| PipelineError::Read(shown.clone(), e))?;
+        let canon = path
+            .canonicalize()
+            .map_err(|e| PipelineError::Read(shown.clone(), e))?;
+        if !canon.starts_with(&canon_root) {
+            return Err(PipelineError::Invalid(format!(
+                "{shown}: fuera del proyecto"
+            )));
+        }
+        let Some((f, md)) = crate::workspace::open_regular(&canon)
+            .map_err(|e| PipelineError::Read(shown.clone(), e))?
+        else {
+            return Err(PipelineError::Invalid(format!(
+                "{shown}: no es un archivo regular"
+            )));
+        };
+        if md.len() > MAX_PIPELINE_BYTES {
+            return Err(PipelineError::Invalid(format!("{shown}: demasiado grande")));
+        }
+        let mut bytes = Vec::with_capacity(md.len() as usize);
+        f.take(MAX_PIPELINE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| PipelineError::Read(shown.clone(), e))?;
+        if bytes.len() as u64 > MAX_PIPELINE_BYTES {
+            return Err(PipelineError::Invalid(format!("{shown}: demasiado grande")));
+        }
+        let s = String::from_utf8(bytes)
+            .map_err(|e| PipelineError::Invalid(format!("{shown}: {e}")))?;
         Self::parse(&s, &shown)
     }
 
@@ -228,6 +258,34 @@ mod tests {
                 matches!(Pipeline::load(&d, Some(n)), Err(PipelineError::Invalid(_))),
                 "{n}"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rechaza_enlace_fuera_y_fifo_en_pipeline() {
+        use std::os::unix::fs::symlink;
+        let root = crate::workspace::testutil::TempDir::new("pipe-sec");
+        let out = crate::workspace::testutil::TempDir::new("pipe-sec-out");
+        std::fs::create_dir_all(root.path().join(".wari")).unwrap();
+        let outside = out.path().join("p.json");
+        std::fs::write(&outside, OK).unwrap();
+        symlink(&outside, root.path().join(".wari/pipeline.json")).unwrap();
+        assert!(matches!(
+            Pipeline::load(root.path(), None),
+            Err(PipelineError::Invalid(_))
+        ));
+        std::fs::remove_file(root.path().join(".wari/pipeline.json")).unwrap();
+        let fifo = root.path().join(".wari/pipeline.json");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            assert!(matches!(
+                Pipeline::load(root.path(), None),
+                Err(PipelineError::Invalid(_))
+            ));
         }
     }
 }

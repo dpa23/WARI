@@ -515,13 +515,33 @@ impl CheckpointStore {
             .map_err(io_err("resolver raíz", &self.root))
     }
 
-    /// Crea `dir` (bajo `.wari`) y comprueba que no se salió de la raíz por un
-    /// symlink en `.wari`.
+    /// Crea `dir` (bajo `.wari`) paso a paso sin seguir enlaces simbólicos ni
+    /// salir de la raíz: un `.wari` enlazado al exterior no llega a crear
+    /// carpetas fuera.
     fn ensure_dir(&self, dir: &Path) -> Result<()> {
-        fs::create_dir_all(dir).map_err(io_err("crear carpeta", dir))?;
-        let canon = dir.canonicalize().map_err(io_err("resolver", dir))?;
-        if !canon.starts_with(self.canonical_root()?) {
-            return Err(CheckpointError::OutsideRoot(dir.to_path_buf()));
+        let outside = || CheckpointError::OutsideRoot(dir.to_path_buf());
+        let rel = dir.strip_prefix(&self.root).map_err(|_| outside())?;
+        let mut cur = self.canonical_root()?;
+        for c in rel.components() {
+            let Component::Normal(name) = c else {
+                return Err(outside());
+            };
+            cur.push(name);
+            match fs::symlink_metadata(&cur) {
+                Ok(md) if md.file_type().is_symlink() || !md.is_dir() => return Err(outside()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        let md = fs::symlink_metadata(&cur).map_err(io_err("stat", &cur))?;
+                        if md.file_type().is_symlink() || !md.is_dir() {
+                            return Err(outside());
+                        }
+                    }
+                    Err(e) => return Err(io_err("crear carpeta", &cur)(e)),
+                },
+                Err(e) => return Err(io_err("stat", &cur)(e)),
+            }
         }
         Ok(())
     }
@@ -925,6 +945,25 @@ mod tests {
         ));
         assert_eq!(read(t.path(), "ok.txt"), "del agente");
         assert_eq!(read(t.path(), "dir"), "archivo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_enlace_en_wari_no_crea_carpetas_fuera() {
+        use std::os::unix::fs::symlink;
+        let t = TempDir::new("cp-wari-link");
+        let out = TempDir::new("cp-wari-link-out");
+        let a = write(t.path(), "a.txt", "antes");
+        symlink(out.path(), t.path().join(".wari")).unwrap();
+        let s = CheckpointStore::new(t.path());
+        assert!(matches!(
+            s.save("oc", 1, &a),
+            Err(CheckpointError::OutsideRoot(_))
+        ));
+        assert!(
+            !out.path().join("checkpoints").exists(),
+            "creó carpetas fuera del proyecto"
+        );
     }
 
     #[cfg(unix)]

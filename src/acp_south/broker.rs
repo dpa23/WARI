@@ -94,12 +94,25 @@ pub(crate) fn internal(msg: impl Into<String>) -> agent_client_protocol::Error {
     agent_client_protocol::Error::internal_error().data(msg.into())
 }
 
+/// Tope de lectura por `fs/read_text_file`: evita agotar la memoria si un
+/// agente pide un binario o volcado enorme del proyecto.
+const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Lectura limitada al proyecto: el broker no da a un agente más alcance que
 /// la carpeta en la que trabaja. Las rutas relativas son del proyecto.
 pub fn read_text_file(
     root: &Path,
     req: &ReadTextFileRequest,
 ) -> Result<String, agent_client_protocol::Error> {
+    read_text_file_capped(root, req, MAX_READ_BYTES)
+}
+
+fn read_text_file_capped(
+    root: &Path,
+    req: &ReadTextFileRequest,
+    max_bytes: u64,
+) -> Result<String, agent_client_protocol::Error> {
+    use std::io::Read;
     let shown = req.path.display();
     let joined = if req.path.is_absolute() {
         req.path.clone()
@@ -115,7 +128,26 @@ pub fn read_text_file(
     if !abs.starts_with(&root) {
         return Err(internal(format!("{shown}: fuera del proyecto")));
     }
-    let text = std::fs::read_to_string(&abs).map_err(|e| internal(format!("{shown}: {e}")))?;
+    let Some((f, md)) =
+        crate::workspace::open_regular(&abs).map_err(|e| internal(format!("{shown}: {e}")))?
+    else {
+        return Err(internal(format!("{shown}: no es un archivo regular")));
+    };
+    if md.len() > max_bytes {
+        return Err(internal(format!(
+            "{shown}: supera el límite de lectura ({max_bytes} bytes)"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(md.len() as usize);
+    f.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| internal(format!("{shown}: {e}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(internal(format!(
+            "{shown}: supera el límite de lectura ({max_bytes} bytes)"
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| internal(format!("{shown}: {e}")))?;
     let start = req.line.map_or(0, |l| l.saturating_sub(1) as usize);
     if start == 0 && req.limit.is_none() {
         return Ok(text);
@@ -177,6 +209,9 @@ fn write_inside(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     check(existing)?;
     std::fs::create_dir_all(parent)?;
     let target = check(parent)?.join(name);
+    if target.starts_with(root.join(".wari")) {
+        return Err(outside());
+    }
     if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(std::io::Error::other("el destino es un enlace simbólico"));
     }
@@ -350,7 +385,24 @@ mod tests {
                 read_text_file(&d, &link).is_err(),
                 "un symlink no saca del proyecto"
             );
+            // Un symlink interno hacia un archivo del proyecto sí vale.
+            std::os::unix::fs::symlink(&f, d.join("interno")).unwrap();
+            let inside_link = ReadTextFileRequest::new("s", d.join("interno"));
+            assert!(read_text_file(&d, &inside_link).unwrap().starts_with("uno"));
+            // Una FIFO dentro del proyecto se rechaza sin bloquearse.
+            let fifo = d.join("tubo");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                let fifo_req = ReadTextFileRequest::new("s", &fifo);
+                assert!(read_text_file(&d, &fifo_req).is_err());
+            }
         }
+        // Tope de tamaño.
+        let capped = ReadTextFileRequest::new("s", &f);
+        assert!(read_text_file_capped(&d, &capped, 5).is_err());
         std::fs::remove_file(outside).ok();
         std::fs::remove_dir_all(d).ok();
     }

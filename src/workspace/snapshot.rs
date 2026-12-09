@@ -40,8 +40,6 @@ pub struct Snapshots {
     root: PathBuf,
     /// Raíz del proyecto relativa a la del repositorio (`""` o `sub/dir/`).
     prefix: String,
-    /// `.wari`, donde van los índices temporales.
-    wari: PathBuf,
     /// Índice del usuario, para sembrar el propio (caché de stat).
     user_index: Option<PathBuf>,
     /// Numera los índices temporales.
@@ -78,7 +76,6 @@ impl Snapshots {
         Some(Snapshots {
             root: root.to_path_buf(),
             prefix,
-            wari: root.join(".wari"),
             user_index,
             seq: AtomicU64::new(0),
             lock: Mutex::new(()),
@@ -95,11 +92,11 @@ impl Snapshots {
     /// árbol: lo anterior a `mark` está en la instantánea.
     pub fn take_marked<T>(&self, mark: impl FnOnce() -> T) -> (T, io::Result<String>) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = std::fs::create_dir_all(&self.wari) {
-            return (mark(), Err(e));
-        }
-        ignore_own_files(&self.wari);
-        let index = self.wari.join(format!(
+        let wari = match prepare_wari(&self.root) {
+            Ok(w) => w,
+            Err(e) => return (mark(), Err(e)),
+        };
+        let index = wari.join(format!(
             "git-index-{}-{}",
             std::process::id(),
             self.seq.fetch_add(1, Ordering::Relaxed)
@@ -109,7 +106,7 @@ impl Snapshots {
         let seeded = self
             .user_index
             .as_ref()
-            .is_some_and(|u| std::fs::copy(u, &index).is_ok());
+            .is_some_and(|u| seed_index(u, &index));
         let marked = mark();
         let mut tree = self.write_tree(&index);
         if seeded
@@ -148,10 +145,9 @@ impl Snapshots {
     /// ignorada, es un enlace o un submódulo; quien llama recurre al disco.
     pub fn read(&self, tree: &str, rel: &str) -> io::Result<Option<Prev>> {
         let full = format!("{}{rel}", self.prefix);
-        let out = git(
+        let out = git_literal(
             &self.root,
             &["ls-tree", "-z", "--full-tree", tree, "--", &full],
-            None,
             READ_TIMEOUT,
         )?;
         let entry = String::from_utf8_lossy(&out);
@@ -182,6 +178,7 @@ impl Snapshots {
 
     /// ¿Ignora git esta ruta (por patrones, esté o no seguida)?
     fn ignored(&self, rel: &str) -> io::Result<bool> {
+        // `git check-ignore` rechaza `--literal-pathspecs` con código 128.
         match git_status(
             &self.root,
             &["check-ignore", "-q", "--no-index", "--", rel],
@@ -194,6 +191,48 @@ impl Snapshots {
     }
 }
 
+/// Asegura `<root>/.wari` como carpeta real (sin seguir un enlace simbólico) y
+/// escribe `.wari/.gitignore` de forma segura.
+fn prepare_wari(root: &Path) -> io::Result<PathBuf> {
+    let canon = root.canonicalize()?;
+    let wari = canon.join(".wari");
+    match std::fs::symlink_metadata(&wari) {
+        Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+            return Err(io::Error::other(".wari no es una carpeta válida"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match std::fs::create_dir(&wari) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let md = std::fs::symlink_metadata(&wari)?;
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(io::Error::other(".wari no es una carpeta válida"));
+                }
+            }
+            Err(e) => return Err(e),
+        },
+        Err(e) => return Err(e),
+    }
+    ignore_own_files(&wari);
+    Ok(wari)
+}
+
+/// Copia el índice del usuario a `dst` solo si el origen es un archivo regular
+/// y `dst` no existe aún (sin seguir enlaces simbólicos en ninguno de los dos).
+fn seed_index(src: &Path, dst: &Path) -> bool {
+    let Ok(Some((mut r, _))) = super::open_regular(src) else {
+        return false;
+    };
+    let Ok(mut w) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+    else {
+        return false;
+    };
+    io::copy(&mut r, &mut w).is_ok()
+}
+
 /// Borra un índice temporal y su cerrojo (git lo deja si muere a medias).
 fn remove_index(index: &Path) {
     let _ = std::fs::remove_file(index);
@@ -203,16 +242,25 @@ fn remove_index(index: &Path) {
 }
 
 /// `.wari/.gitignore` para que git no vea checkpoints ni el índice propio
-/// (la configuración de `.wari/` sí puede versionarse).
+/// (la configuración de `.wari/` sí puede versionarse). `create_new` no sigue
+/// un enlace simbólico existente ni roto.
 fn ignore_own_files(wari: &Path) {
+    use std::io::Write;
     let path = wari.join(".gitignore");
-    if !path.exists() {
-        let _ = std::fs::write(&path, "checkpoints/\ngit-index*\n");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        let _ = f.write_all(b"checkpoints/\ngit-index*\n");
     }
 }
 
-fn command(root: &Path, args: &[&str], index: Option<&Path>) -> Command {
+fn command(root: &Path, args: &[&str], index: Option<&Path>, literal: bool) -> Command {
     let mut cmd = Command::new("git");
+    if literal {
+        cmd.arg("--literal-pathspecs");
+    }
     cmd.arg("-C")
         .arg(root)
         .args(args)
@@ -220,6 +268,7 @@ fn command(root: &Path, args: &[&str], index: Option<&Path>) -> Command {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_LITERAL_PATHSPECS")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -237,7 +286,22 @@ fn command(root: &Path, args: &[&str], index: Option<&Path>) -> Command {
 
 /// Ejecuta git y devuelve su salida estándar (error si no sale con 0).
 fn git(root: &Path, args: &[&str], index: Option<&Path>, limit: Duration) -> io::Result<Vec<u8>> {
-    let (code, out, err) = run(command(root, args, index), limit)?;
+    git_inner(root, args, index, false, limit)
+}
+
+/// Como [`git`], pero tratando las rutas literalmente (sin globs ni `:(...)`).
+fn git_literal(root: &Path, args: &[&str], limit: Duration) -> io::Result<Vec<u8>> {
+    git_inner(root, args, None, true, limit)
+}
+
+fn git_inner(
+    root: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    literal: bool,
+    limit: Duration,
+) -> io::Result<Vec<u8>> {
+    let (code, out, err) = run(command(root, args, index, literal), limit)?;
     if code == 0 {
         Ok(out)
     } else {
@@ -251,7 +315,7 @@ fn git(root: &Path, args: &[&str], index: Option<&Path>, limit: Duration) -> io:
 
 /// Ejecuta git y devuelve solo su código de salida.
 fn git_status(root: &Path, args: &[&str], limit: Duration) -> io::Result<i32> {
-    Ok(run(command(root, args, None), limit)?.0)
+    Ok(run(command(root, args, None, false), limit)?.0)
 }
 
 /// Lanza la orden, lee sus salidas y la mata (con su grupo) si pasa de `limit`.
@@ -508,5 +572,57 @@ mod tests {
             })
         ));
         assert_eq!(s.read(&tree, "enlace").unwrap(), None);
+    }
+
+    #[test]
+    fn rutas_con_corchetes_o_comodines_se_leen_literalmente() {
+        if !has_git() {
+            return;
+        }
+        let t = repo("snap-glob");
+        let root = t.path();
+        std::fs::write(root.join("a[0].txt"), "cero").unwrap();
+        std::fs::write(root.join("a0.txt"), "otro").unwrap();
+        let s = Snapshots::open(root).unwrap();
+        let tree = s.take().unwrap();
+        std::fs::write(root.join("a[0].txt"), "cambiado").unwrap();
+        assert_eq!(
+            s.read(&tree, "a[0].txt").unwrap(),
+            Some(Prev::File {
+                bytes: b"cero".to_vec(),
+                executable: false
+            })
+        );
+        assert_eq!(s.read(&tree, "nuevo[1].txt").unwrap(), Some(Prev::Absent));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enlaces_en_wari_no_escriben_fuera_del_proyecto() {
+        use std::os::unix::fs::symlink;
+        if !has_git() {
+            return;
+        }
+        let t = repo("snap-wari-link");
+        let out = TempDir::new("snap-wari-link-out");
+        std::fs::write(t.path().join("a.txt"), "uno").unwrap();
+        symlink(out.path(), t.path().join(".wari")).unwrap();
+        let s = Snapshots::open(t.path()).unwrap();
+        assert!(s.take().is_err(), "debía rechazar .wari como enlace");
+        assert!(
+            std::fs::read_dir(out.path()).unwrap().next().is_none(),
+            "escribió fuera del proyecto"
+        );
+
+        // Y un enlace roto en `.wari/.gitignore` no crea el archivo destino.
+        std::fs::remove_file(t.path().join(".wari")).unwrap();
+        std::fs::create_dir(t.path().join(".wari")).unwrap();
+        let target = out.path().join("creado-por-gitignore");
+        symlink(&target, t.path().join(".wari/.gitignore")).unwrap();
+        s.take().unwrap();
+        assert!(
+            !target.exists(),
+            "siguió el enlace roto de .wari/.gitignore"
+        );
     }
 }

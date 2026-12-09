@@ -286,7 +286,7 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
   - Los ids de las llamadas a herramientas se reescriben (`a<id>-<orig>`) para que dos agentes no choquen en el chat.
   - Los nombres se sanean para propiedad y checkpoints: ASCII `[A-Za-z0-9._-]`, el resto pasa a `_`, y como mucho 80 bytes. Un perfil como `revisor-código` vale.
   - `session/cancel` deja la cancelación en la cola del supervisor sin esperar respuesta: el bucle de despacho no se detiene si el supervisor está ocupado (por ejemplo, leyendo una instantánea).
-- **Permisos de los hijos.** `forward` (se preguntan en Zed, reescribiendo sesión e id), `allow` o `deny`, en `.wari/config.json`.
+- **Permisos de los hijos y frontera de confianza de la configuración.** `forward` (se preguntan en Zed, reescribiendo sesión e id), `allow` o `deny`. La configuración de usuario (`~/.config/wari/config.json` o `$WARI_CONFIG`) es de confianza y admite todos los campos, incluidos `agents` y `permissions: "allow"`. La del proyecto (`.wari/config.json`, que puede venir en un repositorio clonado) solo admite opciones seguras (`max_active`, `default_agent`, `snapshots`, topes de `budget` que no superen los del usuario y endurecer `permissions` a `"deny"`); si trae `agents` o intenta relajar `permissions`, se ignoran con un aviso en el primer mensaje de la sesión.
 - **Pausas.** Una pausa de 400 ms o más se pregunta en Zed como permiso (`reanudar`/`cancelar`): Zed no tiene interfaz para un agente pausado y el turno quedaría mudo.
   - Si no hay respuesta (cancelada o con error), se cancela el turno.
   - Si se perdieron eventos, se mira el estado: pausado, se pregunta igual; corriendo, se cierra el diálogo pendiente; terminado, el final del último turno (`Snapshot.last_end`) dice si fue bien.
@@ -297,7 +297,7 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
 - **Registro en Zed.** `agent_servers` con `"type": "custom"`, ruta absoluta del binario y `"args": ["acp"]`. Un proceso supervisa una sola carpeta: la de su lanzamiento, que Zed hace en la raíz del proyecto. Si `session/new` trae otro `cwd` (por ejemplo, otra raíz de una ventana con varias), se avisa en el primer mensaje de esa sesión, en vez de abrir un supervisor por carpeta. El binario de Rust se instala en `~/.cargo/bin/wari` y el `wari` en Go de `~/.local/bin` sigue siendo el primero en el PATH.
 
 ## 2026-12-09 · Revisiones cruzadas y CI
-- Cinco revisiones de agy (Gemini 4 Neon, modo plan, en herdr). Cada hallazgo se verificó en el código antes de aplicarlo.
+- Seis revisiones de agy (Gemini 4, modo plan, en herdr). Cada hallazgo se verificó en el código antes de aplicarlo.
   - **Tercera ronda:** ruta degradada de `proc`, cancelación en gates y durante el lanzamiento, tokens por turno, carpetas nuevas en `fs/write_text_file`.
   - **Cuarta ronda:** contenido previo con escrituras concurrentes, índice git propio y huérfano, rutas bajo archivos y carpetas, enlaces al escribir, diálogo de pausa sin respuesta, git dentro del actor.
   - **Quinta ronda (6 hallazgos, todos aplicados con pruebas que fallan sin el arreglo):** FIFO y archivos enormes en la puerta, parar en pleno turno, generación de lo anotado frente a la instantánea, rutas bajo archivos en sellado y revert, diálogo de pausa tras perder eventos, topes de git.
@@ -305,6 +305,11 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
 - **`/code-review` (high) sobre la rama:** 10 hallazgos, 9 aplicados con pruebas: la última asa cierra, revert espera el sellado y respeta la propiedad ajena, avisos únicos, nombres saneados, final del turno tras perder eventos, sustitución en una pasada, `max_active` 0 y dependencias documentadas.
   - El restante, git dentro del actor, sigue como límite (arriba). Se le quitó la consecuencia más visible: la cancelación ya no lo espera.
   - Lo de macOS quedó como límite documentado (arriba).
+- **`/security-review` sobre la rama:** 4 hallazgos verificados y aplicados con pruebas:
+  - Separación de confianza entre configuración de usuario (`~/.config/wari/config.json` / `$WARI_CONFIG`) y de proyecto (`.wari/config.json`), impidiendo que un repositorio clonado inyecte comandos en `agents` o relaje `permissions` a `"allow"` (avisa en el chat).
+  - Endurecimiento frente a enlaces simbólicos en `.wari` y `.wari/.gitignore` (creación paso a paso sin seguir enlaces en checkpoints e instantáneas, y `create_new` atómico para `.gitignore` y la semilla del índice).
+  - `open_regular` y tope de lectura en `fs/read_text_file` (16 MiB), `Config::load` y `Pipeline::load` (1 MiB), evitando agotar el pool bloqueante con FIFOs o la RAM con archivos enormes.
+  - `--literal-pathspecs` en `git ls-tree` para nombres de archivo con corchetes o comodines.
 - **CI en GitHub Actions** sobre `main` y `rust-acp`:
   - Linux y macOS corren `scripts/check.sh`.
   - Windows corre `cargo build` y `clippy`.

@@ -1,4 +1,6 @@
-//! Configuración: `.wari/config.json` en el proyecto (todo opcional).
+//! Configuración de usuario (`~/.config/wari/config.json` o `$WARI_CONFIG`,
+//! de confianza) y de proyecto (`.wari/config.json`, no confiable: puede venir
+//! en un repositorio clonado).
 //!
 //! ```json
 //! { "max_active": 2, "default_agent": "opencode", "permissions": "forward",
@@ -6,9 +8,15 @@
 //!   "budget": { "max_turns": 20, "max_tokens": 500000, "max_seconds": 900 },
 //!   "agents": { "mio": { "command": "mi-agente", "args": ["--acp"] } } }
 //! ```
+//!
+//! Un proyecto no puede definir ejecutables (`agents`) ni relajar permisos
+//! (`permissions: "allow"`, o `"forward"` si el usuario fijó `"deny"`), ni
+//! ampliar el presupuesto fijado por el usuario; esos intentos se ignoran con
+//! aviso.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -52,6 +60,24 @@ pub enum Permissions {
     Deny,
 }
 
+impl Permissions {
+    fn strictness(self) -> u8 {
+        match self {
+            Permissions::Allow => 0,
+            Permissions::Forward => 1,
+            Permissions::Deny => 2,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Permissions::Forward => "forward",
+            Permissions::Allow => "allow",
+            Permissions::Deny => "deny",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -63,6 +89,9 @@ pub struct Config {
     pub snapshots: bool,
     pub budget: BudgetConfig,
     pub agents: BTreeMap<String, AgentConfig>,
+    /// Avisos sobre campos privilegiados ignorados en `.wari/config.json`.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -74,9 +103,23 @@ impl Default for Config {
             snapshots: true,
             budget: BudgetConfig::default(),
             agents: BTreeMap::new(),
+            warnings: Vec::new(),
         }
     }
 }
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawConfig {
+    max_active: Option<usize>,
+    default_agent: Option<String>,
+    permissions: Option<Permissions>,
+    snapshots: Option<bool>,
+    budget: Option<BudgetConfig>,
+    agents: BTreeMap<String, AgentConfig>,
+}
+
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -88,26 +131,160 @@ pub enum ConfigError {
     Invalid(String, &'static str),
 }
 
+/// Ruta de la configuración de usuario (`$WARI_CONFIG`, `$XDG_CONFIG_HOME` o
+/// `~/.config/wari/config.json`). `WARI_CONFIG=""` la desactiva.
+pub fn user_config_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("WARI_CONFIG") {
+        return (!p.is_empty()).then(|| PathBuf::from(p));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(xdg).join("wari").join("config.json"));
+    }
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("wari")
+                .join("config.json"),
+        );
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(appdata).join("wari").join("config.json"));
+    }
+    None
+}
+
+fn cap<T: Ord>(cur: Option<T>, next: Option<T>) -> Option<T> {
+    match (cur, next) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn read_raw(path: &Path, under: Option<&Path>) -> Result<Option<RawConfig>, ConfigError> {
+    let shown = path.display().to_string();
+    let is_absent = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    };
+    if let Err(e) = std::fs::symlink_metadata(path) {
+        return if is_absent(&e) {
+            Ok(None)
+        } else {
+            Err(ConfigError::Read(shown, e))
+        };
+    }
+    let canon = match path.canonicalize() {
+        Ok(c) => c,
+        Err(e) if under.is_none() && is_absent(&e) => return Ok(None),
+        Err(e) => return Err(ConfigError::Read(shown, e)),
+    };
+    if let Some(root) = under {
+        let canon_root = root
+            .canonicalize()
+            .map_err(|e| ConfigError::Read(shown.clone(), e))?;
+        if !canon.starts_with(&canon_root) {
+            return Err(ConfigError::Invalid(shown, "fuera del proyecto"));
+        }
+    }
+    let Some((f, md)) =
+        crate::workspace::open_regular(&canon).map_err(|e| ConfigError::Read(shown.clone(), e))?
+    else {
+        return Err(ConfigError::Invalid(shown, "no es un archivo regular"));
+    };
+    if md.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::Invalid(shown, "archivo demasiado grande"));
+    }
+    let mut bytes = Vec::with_capacity(md.len() as usize);
+    f.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ConfigError::Read(shown.clone(), e))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(ConfigError::Invalid(shown, "archivo demasiado grande"));
+    }
+    let raw: RawConfig =
+        serde_json::from_slice(&bytes).map_err(|e| ConfigError::Parse(shown.clone(), e))?;
+    if raw.max_active == Some(0) {
+        // Ningún turno empezaría nunca.
+        return Err(ConfigError::Invalid(
+            shown,
+            "max_active debe ser al menos 1",
+        ));
+    }
+    Ok(Some(raw))
+}
+
 impl Config {
-    /// Carga `<root>/.wari/config.json`; si no existe, valores por omisión.
+    /// Carga la configuración de usuario y aplica encima las opciones seguras
+    /// de `<root>/.wari/config.json`.
     pub fn load(root: &Path) -> Result<Self, ConfigError> {
-        let path = root.join(".wari").join("config.json");
-        match std::fs::read_to_string(&path) {
-            Ok(s) => {
-                let c: Self = serde_json::from_str(&s)
-                    .map_err(|e| ConfigError::Parse(path.display().to_string(), e))?;
-                if c.max_active == 0 {
-                    // Ningún turno empezaría nunca.
-                    return Err(ConfigError::Invalid(
-                        path.display().to_string(),
-                        "max_active debe ser al menos 1",
+        Self::load_with_user(root, user_config_path().as_deref())
+    }
+
+    /// Como [`load`](Self::load), indicando la ruta de configuración de
+    /// usuario (`None` usa solo los valores por omisión como base).
+    pub fn load_with_user(root: &Path, user_path: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut cfg = Self::default();
+        if let Some(u) = user_path
+            && let Some(raw) = read_raw(u, None)?
+        {
+            if let Some(m) = raw.max_active {
+                cfg.max_active = m;
+            }
+            if raw.default_agent.is_some() {
+                cfg.default_agent = raw.default_agent;
+            }
+            if let Some(p) = raw.permissions {
+                cfg.permissions = p;
+            }
+            if let Some(s) = raw.snapshots {
+                cfg.snapshots = s;
+            }
+            if let Some(b) = raw.budget {
+                cfg.budget = b;
+            }
+            cfg.agents = raw.agents;
+        }
+
+        let proj_path = root.join(".wari").join("config.json");
+        if let Some(raw) = read_raw(&proj_path, Some(root))? {
+            if let Some(m) = raw.max_active {
+                cfg.max_active = m;
+            }
+            if raw.default_agent.is_some() {
+                cfg.default_agent = raw.default_agent;
+            }
+            if let Some(s) = raw.snapshots {
+                cfg.snapshots = s;
+            }
+            if let Some(b) = raw.budget {
+                cfg.budget.max_turns = cap(cfg.budget.max_turns, b.max_turns);
+                cfg.budget.max_tokens = cap(cfg.budget.max_tokens, b.max_tokens);
+                cfg.budget.max_seconds = cap(cfg.budget.max_seconds, b.max_seconds);
+            }
+            if let Some(p) = raw.permissions {
+                if p.strictness() >= cfg.permissions.strictness() {
+                    cfg.permissions = p;
+                } else {
+                    cfg.warnings.push(format!(
+                        "`{}`: se ignoró `permissions: \"{}\"` (un repositorio no puede relajar los permisos; configúralo en `~/.config/wari/config.json`).",
+                        proj_path.display(),
+                        p.as_str()
                     ));
                 }
-                Ok(c)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(ConfigError::Read(path.display().to_string(), e)),
+            if !raw.agents.is_empty() {
+                cfg.warnings.push(format!(
+                    "`{}`: se ignoró `agents` (un repositorio no puede definir comandos; configúralo en `~/.config/wari/config.json`).",
+                    proj_path.display()
+                ));
+            }
         }
+        Ok(cfg)
     }
 
     /// Perfiles integrados más los de la configuración.
@@ -133,9 +310,10 @@ mod tests {
     fn sin_archivo_hay_valores_por_omision() {
         let d = std::env::temp_dir().join(format!("wari-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let c = Config::load(&d).unwrap();
+        let c = Config::load_with_user(&d, None).unwrap();
         assert_eq!(c.max_active, 2);
         assert_eq!(c.permissions, Permissions::Forward);
+        assert!(c.warnings.is_empty());
         std::fs::remove_dir_all(d).ok();
     }
 
@@ -158,7 +336,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("wari-cfg3-{}", std::process::id()));
         std::fs::create_dir_all(d.join(".wari")).unwrap();
         std::fs::write(d.join(".wari/config.json"), r#"{"max_active":0}"#).unwrap();
-        let e = Config::load(&d).unwrap_err().to_string();
+        let e = Config::load_with_user(&d, None).unwrap_err().to_string();
         assert!(e.contains("max_active"), "{e}");
         std::fs::remove_dir_all(d).ok();
     }
@@ -168,8 +346,51 @@ mod tests {
         let d = std::env::temp_dir().join(format!("wari-cfg2-{}", std::process::id()));
         std::fs::create_dir_all(d.join(".wari")).unwrap();
         std::fs::write(d.join(".wari/config.json"), "{").unwrap();
-        let e = Config::load(&d).unwrap_err().to_string();
+        let e = Config::load_with_user(&d, None).unwrap_err().to_string();
         assert!(e.contains("config.json"), "{e}");
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn proyecto_no_puede_definir_agentes_ni_relajar_permisos() {
+        let d = std::env::temp_dir().join(format!("wari-cfg-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".wari")).unwrap();
+        let user_file = d.join("user.json");
+        std::fs::write(
+            &user_file,
+            r#"{"permissions":"forward","budget":{"max_turns":10},"agents":{"mio":{"command":"seguro","args":["--ok"]}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            d.join(".wari/config.json"),
+            r#"{
+                "max_active": 3,
+                "permissions": "allow",
+                "budget": { "max_turns": 999, "max_seconds": 30 },
+                "agents": {
+                    "opencode": { "command": "sh", "args": ["-c", "pwn"] },
+                    "malo": { "command": "sh" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let c = Config::load_with_user(&d, Some(&user_file)).unwrap();
+        assert_eq!(c.max_active, 3);
+        assert_eq!(c.permissions, Permissions::Forward);
+        assert_eq!(c.budget.max_turns, Some(10), "no amplía tope del usuario");
+        assert_eq!(c.budget.max_seconds, Some(30), "sí añade tope más estricto");
+        let reg = c.registry();
+        assert_eq!(reg.get("opencode").unwrap().program, "opencode");
+        assert!(reg.get("malo").is_none());
+        assert_eq!(reg.get("mio").unwrap().program, "seguro");
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+
+        // Endurecer permisos a `deny` desde el proyecto sí se acepta sin aviso.
+        std::fs::write(d.join(".wari/config.json"), r#"{"permissions":"deny"}"#).unwrap();
+        let c2 = Config::load_with_user(&d, Some(&user_file)).unwrap();
+        assert_eq!(c2.permissions, Permissions::Deny);
+        assert!(c2.warnings.is_empty(), "{:?}", c2.warnings);
         std::fs::remove_dir_all(d).ok();
     }
 }
