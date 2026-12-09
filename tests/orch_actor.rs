@@ -19,6 +19,7 @@ struct Fake {
     pending_cancel: AtomicBool,
     /// Canal de eventos del turno en curso, para inyectar eventos tardíos.
     events: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
+    slow_shutdown: Option<Arc<Notify>>,
 }
 
 impl Driver for Fake {
@@ -63,6 +64,9 @@ impl Driver for Fake {
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.shut.store(true, Ordering::SeqCst);
+            if let Some(n) = &self.slow_shutdown {
+                n.notified().await;
+            }
             self.cancelled.notify_one();
         })
     }
@@ -88,6 +92,9 @@ struct FakeLauncher {
     fail: Option<String>,
     /// Puertas de escritura recibidas, en orden de lanzamiento.
     gates: Mutex<Vec<Gate>>,
+    /// Si está, `shutdown` espera un `notify_one` antes de cortar el turno
+    /// (un proceso que tarda en morir).
+    slow_shutdown: Option<Arc<Notify>>,
 }
 
 /// Cuenta un lanzamiento soltado a medias.
@@ -120,6 +127,7 @@ impl Launcher for FakeLauncher {
             turns: p.turns,
             pending_cancel: AtomicBool::new(false),
             events: p.events,
+            slow_shutdown: self.slow_shutdown.clone(),
         };
         let (hold, dropped) = (self.hold.clone(), self.dropped.clone());
         if let Some(e) = self.fail.clone() {
@@ -163,6 +171,18 @@ fn sup_full(
     hold: Option<Arc<Notify>>,
     root: Option<std::path::PathBuf>,
 ) -> (Handle, Arc<FakeLauncher>) {
+    sup_slow(script, max_active, hold, root, None)
+}
+
+/// Como `sup_full`; con `slow_shutdown`, parar a un agente espera esa señal
+/// para cortar su turno (un proceso que tarda en morir).
+fn sup_slow(
+    script: Vec<TurnEvent>,
+    max_active: usize,
+    hold: Option<Arc<Notify>>,
+    root: Option<std::path::PathBuf>,
+    slow_shutdown: Option<Arc<Notify>>,
+) -> (Handle, Arc<FakeLauncher>) {
     let l = Arc::new(FakeLauncher {
         script,
         probes: Mutex::new(Vec::new()),
@@ -170,6 +190,7 @@ fn sup_full(
         dropped: Arc::default(),
         fail: None,
         gates: Mutex::default(),
+        slow_shutdown,
     });
     let h = Supervisor::spawn(
         SupervisorConfig {
@@ -520,6 +541,7 @@ async fn el_aviso_llega_antes_del_estado_final() {
         dropped: Arc::default(),
         fail: Some("no hay binario".into()),
         gates: Mutex::default(),
+        slow_shutdown: None,
     });
     let h = Supervisor::spawn(
         SupervisorConfig {
@@ -637,22 +659,50 @@ async fn si_falla_el_checkpoint_no_queda_reclamado() {
 async fn two_running(
     dir: &std::path::Path,
 ) -> (Handle, Arc<FakeLauncher>, AgentId, AgentId, Gate, Gate) {
-    let (h, l) = sup_full(vec![], 2, None, Some(dir.to_path_buf()));
+    two_running_with(dir, None).await
+}
+
+/// Espera a que el agente `i` (por orden de lanzamiento) haya recibido
+/// `turns` prompts: el prompt sale tras la instantánea, así que con él el
+/// turno ya la tiene.
+async fn prompted(l: &FakeLauncher, i: usize, turns: usize) {
+    for _ in 0..1000 {
+        let ready = {
+            let p = l.probes.lock().unwrap();
+            p.get(i)
+                .is_some_and(|p| p.turns.load(Ordering::SeqCst) == turns)
+        };
+        if ready {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("el agente {i} no recibió el prompt {turns}");
+}
+
+/// Envía un evento al turno en curso del agente `i`.
+#[cfg(unix)]
+fn inject(l: &FakeLauncher, i: usize, e: TurnEvent) {
+    let tx = l.probes.lock().unwrap()[i]
+        .events
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    tx.send(e).unwrap();
+}
+
+async fn two_running_with(
+    dir: &std::path::Path,
+    slow_shutdown: Option<Arc<Notify>>,
+) -> (Handle, Arc<FakeLauncher>, AgentId, AgentId, Gate, Gate) {
+    let (h, l) = sup_slow(vec![], 2, None, Some(dir.to_path_buf()), slow_shutdown);
     let a = h.submit(spec("a"), "x").await.unwrap();
     let b = h.submit(spec("b"), "x").await.unwrap();
     until(&h, a, AgentState::Running).await;
     until(&h, b, AgentState::Running).await;
-    // El prompt sale tras la instantánea: con él, el turno ya la tiene.
-    for _ in 0..500 {
-        let ready = {
-            let p = l.probes.lock().unwrap();
-            p.len() == 2 && p.iter().all(|p| p.turns.load(Ordering::SeqCst) == 1)
-        };
-        if ready {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    prompted(&l, 0, 1).await;
+    prompted(&l, 1, 1).await;
     let (ga, gb) = {
         let g = l.gates.lock().unwrap();
         (g[0].clone(), g[1].clone())
@@ -728,6 +778,163 @@ async fn por_la_puerta_el_previo_es_el_disco_salvo_que_el_agente_ya_escribiera()
     h.revert(b, None, false).await.unwrap();
     assert_eq!(std::fs::read_to_string(&f1).unwrap(), "del autor");
     assert_eq!(std::fs::read_to_string(&f2).unwrap(), "v0");
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn parar_en_pleno_turno_no_suelta_los_archivos_hasta_que_muere() {
+    let dir = tmp("parar-propiedad");
+    let f = dir.join("a.txt");
+    std::fs::write(&f, "v0").unwrap();
+    let slow = Arc::new(Notify::new());
+    let (h, l, a, b, ga, gb) = two_running_with(&dir, Some(slow.clone())).await;
+    let g = ga.write(&f, b"de a").await.unwrap();
+    std::fs::write(&f, "de a").unwrap();
+    ga.written(&g);
+    h.stop(a).await.unwrap();
+    // El proceso de a aún no murió y puede escribir: el archivo sigue siendo suyo.
+    assert!(gb.write(&f, b"de b").await.is_err());
+    until(&h, b, AgentState::Paused).await;
+    // Al morir, su turno se sella y b, reanudado, puede seguir.
+    let mut updates = h.subscribe();
+    slow.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(Update::TurnEnded { id, .. }) = updates.recv().await
+                && id == a
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("el turno de a no terminó");
+    h.resume(b).await.unwrap();
+    let g = gb.write(&f, b"de b").await.unwrap();
+    std::fs::write(&f, "de b").unwrap();
+    gb.written(&g);
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, b, AgentState::Idle).await;
+    h.revert(b, None, false).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "de a");
+    // La señal lenta es de todos los agentes del lanzador: b también la espera.
+    slow.notify_one();
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lo_anotado_antes_de_la_instantanea_cede_ante_ella() {
+    let dir = tmp("rebase-gen");
+    if !git_init(&dir) {
+        return; // sin git
+    }
+    let signals = tmp("rebase-gen-senales");
+    let (go, waiting) = (signals.join("go"), signals.join("esperando"));
+    // Un filtro de git que retiene la toma en 0-lento.txt (antes que a.txt)
+    // hasta que exista `go`, y avisa de que espera.
+    let filter = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; cat",
+        waiting.display(),
+        go.display()
+    );
+    let ok = std::process::Command::new("git")
+        .args(["config", "filter.lento.clean", &filter])
+        .current_dir(&dir)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok);
+    std::fs::write(dir.join(".gitattributes"), "0-lento.txt filter=lento\n").unwrap();
+    std::fs::write(dir.join("0-lento.txt"), "x").unwrap();
+    let f = dir.join("a.txt");
+    std::fs::write(&f, "v0").unwrap();
+    std::fs::write(&go, "").unwrap();
+    let (h, l) = sup_full(vec![], 3, None, Some(dir.clone()));
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    let b = h.submit(spec("b"), "x").await.unwrap();
+    let c = h.submit(spec("c"), "x").await.unwrap();
+    for i in 0..3 {
+        prompted(&l, i, 1).await;
+    }
+    let ga = l.gates.lock().unwrap()[0].clone();
+    let g = ga.write(&f, b"de a").await.unwrap();
+    std::fs::write(&f, "de a").unwrap();
+    ga.written(&g);
+    for i in [1, 2] {
+        l.probes.lock().unwrap()[i].release.notify_one();
+    }
+    until(&h, b, AgentState::Idle).await;
+    until(&h, c, AgentState::Idle).await;
+    // La instantánea de c se queda tomándose; la de b espera detrás.
+    std::fs::remove_file(&go).unwrap();
+    std::fs::remove_file(&waiting).ok();
+    h.prompt(c, "x").await.unwrap();
+    for _ in 0..1000 {
+        if waiting.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(waiting.exists(), "la instantánea de c no empezó");
+    h.prompt(b, "x").await.unwrap();
+    until(&h, b, AgentState::Running).await;
+    // a termina: lo que deja en a.txt se anota para b y c.
+    l.probes.lock().unwrap()[0].release.notify_one();
+    until(&h, a, AgentState::Idle).await;
+    // El autor cambia a.txt antes de que se tome la instantánea de b.
+    std::fs::write(&f, "del autor").unwrap();
+    std::fs::write(&go, "").unwrap();
+    prompted(&l, 1, 2).await;
+    // b escribe por su cuenta y lo informa.
+    std::fs::write(&f, "de b").unwrap();
+    inject(&l, 1, TurnEvent::Edit { path: f.clone() });
+    for _ in 0..200 {
+        if h.diff(b, None)
+            .await
+            .is_ok_and(|(t, d)| t == 2 && !d.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, b, AgentState::Idle).await;
+    // El previo de b es su instantánea (lo del autor), no lo anotado antes.
+    h.revert(b, None, false).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "del autor");
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(signals).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn una_fifo_en_el_proyecto_no_congela_al_supervisor() {
+    let dir = tmp("fifo");
+    let fifo = dir.join("tubo");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !made {
+        return; // sin mkfifo
+    }
+    let (h, l) = sup_full(vec![], 1, None, Some(dir.clone()));
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    prompted(&l, 0, 1).await;
+    let ga = l.gates.lock().unwrap()[0].clone();
+    // Ni la puerta ni el supervisor se quedan esperando a un escritor.
+    let r = tokio::time::timeout(Duration::from_secs(5), ga.write(&fifo, b"")).await;
+    assert!(r.expect("la puerta se colgó").is_err());
+    // Lo que el agente informa (escrito por su cuenta) tampoco.
+    inject(&l, 0, TurnEvent::Edit { path: fifo.clone() });
+    let s = tokio::time::timeout(Duration::from_secs(5), h.status()).await;
+    assert!(s.expect("el supervisor se colgó").is_ok());
+    l.probes.lock().unwrap()[0].release.notify_one();
+    until(&h, a, AgentState::Idle).await;
     h.shutdown().await;
     std::fs::remove_dir_all(dir).ok();
 }

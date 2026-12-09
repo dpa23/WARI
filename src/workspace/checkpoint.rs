@@ -208,7 +208,7 @@ impl CheckpointStore {
     /// Como [`save`](Self::save), tomando el contenido previo de `base`.
     pub fn save_from(&self, agent: &str, turn: u32, path: &Path, base: Base<'_>) -> Result<()> {
         validate_name(agent)?;
-        let r = self.resolve(path, true)?;
+        let r = self.resolve(path, true, true)?;
         let dir = self.turn_dir(agent, turn);
         let mut m = load_manifest(&dir)?.unwrap_or_default();
         if m.files.contains_key(&r.rel) {
@@ -241,8 +241,14 @@ impl CheckpointStore {
                 Err(e) if is_absent(&e) => Record::absent(),
                 Err(e) => return Err(io_err("stat", &r.abs)(e)),
                 Ok(md) if !md.is_file() => return Err(CheckpointError::NotAFile(r.abs)),
-                Ok(md) => {
-                    let bytes = fs::read(&r.abs).map_err(io_err("leer", &r.abs))?;
+                Ok(_) => {
+                    let Some((mut f, md)) =
+                        super::open_regular(&r.abs).map_err(io_err("abrir", &r.abs))?
+                    else {
+                        return Err(CheckpointError::NotAFile(r.abs));
+                    };
+                    let mut bytes = Vec::new();
+                    f.read_to_end(&mut bytes).map_err(io_err("leer", &r.abs))?;
                     self.record_bytes(&dir, &r.rel, &bytes, mode_of(&md))?
                 }
             },
@@ -289,7 +295,7 @@ impl CheckpointStore {
         for (rel, rec) in m.files.iter_mut() {
             if rec.written.is_none() {
                 match self
-                    .resolve(Path::new(rel), false)
+                    .resolve(Path::new(rel), false, false)
                     .and_then(|r| state_of(&r.abs))
                 {
                     Ok(state) => {
@@ -313,7 +319,7 @@ impl CheckpointStore {
     /// debe tener checkpoint (`save`) en ese turno.
     pub fn record_written(&self, agent: &str, turn: u32, path: &Path) -> Result<()> {
         validate_name(agent)?;
-        let r = self.resolve(path, true)?;
+        let r = self.resolve(path, true, true)?;
         let dir = self.turn_dir(agent, turn);
         let mut m = load_manifest(&dir)?.unwrap_or_default();
         let rec = m
@@ -349,7 +355,9 @@ impl CheckpointStore {
         let mut plan = Vec::with_capacity(m.files.len());
         let mut diverged = Vec::new();
         for (rel, rec) in &m.files {
-            let r = self.resolve(Path::new(rel), false)?;
+            // Restaurar un archivo pide que su carpeta exista o se pueda
+            // crear: si en su lugar hay un archivo, falla aquí, sin tocar nada.
+            let r = self.resolve(Path::new(rel), false, rec.existed)?;
             if r.rel != *rel {
                 return Err(CheckpointError::Corrupt(format!("ruta no canónica: {rel}")));
             }
@@ -379,7 +387,7 @@ impl CheckpointStore {
                     if let Some(parent) = r.abs.parent() {
                         fs::create_dir_all(parent).map_err(io_err("crear carpeta", parent))?;
                         // La carpeta pudo no existir: revalida que sigue bajo la raíz.
-                        self.resolve(Path::new(&r.rel), false)?;
+                        self.resolve(Path::new(&r.rel), false, true)?;
                     }
                     write_atomic_mode(&r.abs, &bytes, rec.mode)
                         .map_err(io_err("restaurar", &r.abs))?;
@@ -445,7 +453,7 @@ impl CheckpointStore {
         let m = load_manifest(&dir)?.unwrap_or_default();
         let mut out = Vec::with_capacity(m.files.len());
         for (rel, rec) in &m.files {
-            let r = self.resolve(Path::new(rel), false)?;
+            let r = self.resolve(Path::new(rel), false, false)?;
             let cur = state_of(&r.abs)?;
             let current_size = match cur {
                 FileState::Absent => None,
@@ -540,13 +548,16 @@ impl CheckpointStore {
     /// mismas reglas que [`save`](Self::save): dentro de la raíz, fuera de
     /// `.wari/` y sin symlink final. Las rutas relativas son relativas a la raíz.
     pub fn resolve_path(&self, path: &Path) -> Result<(PathBuf, String)> {
-        let r = self.resolve(path, true)?;
+        let r = self.resolve(path, true, true)?;
         Ok((r.abs, r.rel))
     }
 
     /// Valida `path` bajo la raíz. `allow_abs`: acepta rutas absolutas (las
-    /// claves del manifiesto son siempre relativas).
-    fn resolve(&self, path: &Path, allow_abs: bool) -> Result<Resolved> {
+    /// claves del manifiesto son siempre relativas). `require_dir`: el
+    /// ancestro existente debe ser una carpeta (para guardar o escribir);
+    /// sin él, una ruta bajo un archivo se resuelve igual y su estado es
+    /// "no existe" (para sellar, comparar y revertir).
+    fn resolve(&self, path: &Path, allow_abs: bool, require_dir: bool) -> Result<Resolved> {
         let root = self.canonical_root()?;
         let outside = || CheckpointError::OutsideRoot(path.to_path_buf());
         if path.is_absolute() && !allow_abs {
@@ -566,14 +577,14 @@ impl CheckpointStore {
         let canon_parent = loop {
             match cur.canonicalize() {
                 Ok(c) => break c,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(e) if is_absent(&e) => {
                     tail.push(cur.file_name().ok_or_else(outside)?.to_os_string());
                     cur = cur.parent().ok_or_else(outside)?.to_path_buf();
                 }
                 Err(e) => return Err(io_err("resolver", &cur)(e)),
             }
         };
-        if !canon_parent.is_dir() {
+        if require_dir && !canon_parent.is_dir() {
             // Bajo un archivo no puede haber nada.
             return Err(CheckpointError::NotAFile(canon_parent));
         }
@@ -637,7 +648,9 @@ fn state_of(abs: &Path) -> Result<FileState> {
         Ok(md) if !md.is_file() => return Err(CheckpointError::NotAFile(abs.to_path_buf())),
         Ok(_) => {}
     }
-    let mut f = fs::File::open(abs).map_err(io_err("abrir", abs))?;
+    let Some((mut f, _)) = super::open_regular(abs).map_err(io_err("abrir", abs))? else {
+        return Err(CheckpointError::NotAFile(abs.to_path_buf()));
+    };
     let mut h = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -858,6 +871,82 @@ mod tests {
                 .written
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dos_niveles_bajo_un_archivo_tampoco() {
+        let t = TempDir::new("cp-notdir2");
+        let s = CheckpointStore::new(t.path());
+        write(t.path(), "src/main.rs", "fn main() {}");
+        assert!(matches!(
+            s.save("oc", 1, &t.path().join("src/main.rs/a/b.rs")),
+            Err(CheckpointError::NotAFile(_))
+        ));
+    }
+
+    #[test]
+    fn una_carpeta_cambiada_por_un_archivo_no_bloquea_el_turno() {
+        let t = TempDir::new("cp-dir-file");
+        let s = CheckpointStore::new(t.path());
+        let ok = write(t.path(), "ok.txt", "antes");
+        s.save("oc", 1, &ok).unwrap();
+        s.save("oc", 1, &t.path().join("dir/f.txt")).unwrap();
+        fs::write(&ok, "del agente").unwrap();
+        write(t.path(), "dir/f.txt", "nuevo");
+        s.seal("oc", 1).unwrap();
+        // La carpeta pasa a ser un archivo: dir/f.txt ya no existe.
+        fs::remove_dir_all(t.path().join("dir")).unwrap();
+        fs::write(t.path().join("dir"), "archivo").unwrap();
+        let d = s.diff_summary("oc", 1).unwrap();
+        assert_eq!(d.len(), 2);
+        // Revertir con --force: dir/f.txt ya está ausente; ok.txt se restaura.
+        let out = s.revert_force("oc", 1).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(read(t.path(), "ok.txt"), "antes");
+        assert_eq!(read(t.path(), "dir"), "archivo");
+    }
+
+    #[test]
+    fn restaurar_bajo_un_archivo_falla_sin_tocar_nada() {
+        let t = TempDir::new("cp-restore-notdir");
+        let s = CheckpointStore::new(t.path());
+        let ok = write(t.path(), "ok.txt", "antes");
+        let f = write(t.path(), "dir/f.txt", "antes");
+        s.save("oc", 1, &ok).unwrap();
+        s.save("oc", 1, &f).unwrap();
+        fs::write(&ok, "del agente").unwrap();
+        fs::write(&f, "del agente").unwrap();
+        s.seal("oc", 1).unwrap();
+        fs::remove_dir_all(t.path().join("dir")).unwrap();
+        fs::write(t.path().join("dir"), "archivo").unwrap();
+        assert!(matches!(
+            s.revert_force("oc", 1),
+            Err(CheckpointError::NotAFile(_))
+        ));
+        assert_eq!(read(t.path(), "ok.txt"), "del agente");
+        assert_eq!(read(t.path(), "dir"), "archivo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn una_fifo_no_se_lee() {
+        let t = TempDir::new("cp-fifo");
+        let s = CheckpointStore::new(t.path());
+        let p = t.path().join("tubo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&p)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+        // Abrirla para leer de forma normal se quedaría esperando a un escritor.
+        assert!(matches!(state_of(&p), Err(CheckpointError::NotAFile(_))));
+        assert!(matches!(
+            s.save("oc", 1, &p),
+            Err(CheckpointError::NotAFile(_))
+        ));
+        assert!(super::super::open_regular(&p).unwrap().is_none());
     }
 
     #[test]

@@ -15,6 +15,7 @@ use super::{
     TurnEvent, Update,
 };
 use crate::workspace::checkpoint::{Base, CheckpointStore, DiffEntry, RevertedFile};
+use crate::workspace::open_regular;
 use crate::workspace::owner::OwnerTable;
 use crate::workspace::snapshot::{Prev, Snapshots};
 
@@ -84,6 +85,9 @@ enum Cmd {
         id: AgentId,
         seq: u64,
         tree: Result<String, String>,
+        /// Generación de `rebase` leída justo antes de que git leyera el
+        /// disco: lo anotado hasta entonces ya está en la instantánea.
+        gen_before: u64,
         text: String,
     },
     Diff {
@@ -261,8 +265,9 @@ struct Agent {
     launch_seq: u64,
     /// Lo que otros agentes dejaron en sus archivos al terminar un turno
     /// durante el de este (o lo que dejó un revert): es el contenido previo
-    /// de esas rutas, más reciente que la instantánea. Ruta relativa.
-    rebase: HashMap<String, Prev>,
+    /// de esas rutas, más reciente que la instantánea. Ruta relativa →
+    /// (generación, contenido).
+    rebase: HashMap<String, (u64, Prev)>,
 }
 
 /// Cómo se entera el supervisor de que un agente toca un archivo.
@@ -325,7 +330,8 @@ pub struct Supervisor;
 /// Contenido de `path` en disco como contenido previo (`None` si no es un
 /// archivo regular).
 fn disk_prev(path: &std::path::Path) -> Option<Prev> {
-    match std::fs::symlink_metadata(path) {
+    use std::io::Read;
+    match open_regular(path) {
         Err(e)
             if matches!(
                 e.kind(),
@@ -334,19 +340,40 @@ fn disk_prev(path: &std::path::Path) -> Option<Prev> {
         {
             Some(Prev::Absent)
         }
-        Ok(md) if md.is_file() => {
+        Ok(Some((mut f, md))) => {
             #[cfg(unix)]
             let executable = {
                 use std::os::unix::fs::PermissionsExt;
                 md.permissions().mode() & 0o111 != 0
             };
             #[cfg(not(unix))]
-            let executable = false;
-            let bytes = std::fs::read(path).ok()?;
+            let executable = {
+                let _ = md;
+                false
+            };
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).ok()?;
             Some(Prev::File { bytes, executable })
         }
         _ => None,
     }
+}
+
+/// ¿Tiene ya `path` exactamente `content`? Solo un archivo regular del mismo
+/// tamaño puede tenerlo; se lee como mucho un byte más.
+fn holds(path: &std::path::Path, content: &[u8]) -> bool {
+    use std::io::Read;
+    let Ok(Some((f, md))) = open_regular(path) else {
+        return false;
+    };
+    if md.len() != content.len() as u64 {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(content.len());
+    f.take(content.len() as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_ok()
+        && buf == content
 }
 
 /// Identificador de esta ejecución del supervisor. Los nombres de agente se
@@ -399,6 +426,7 @@ impl Supervisor {
                     .in_run(&run_id())
                     .expect("identificador de ejecución válido")
             }),
+            rebase_gen: Arc::default(),
             closing: false,
         };
         tokio::spawn(state.run(rx));
@@ -418,6 +446,9 @@ struct State {
     owners: OwnerTable,
     checkpoints: Option<CheckpointStore>,
     snapshots: Option<Arc<Snapshots>>,
+    /// Cuenta las anotaciones de `rebase`; la toma de la instantánea la lee
+    /// justo antes de que git lea el disco, para saber cuáles ya incluye.
+    rebase_gen: Arc<std::sync::atomic::AtomicU64>,
     closing: bool,
 }
 
@@ -500,8 +531,9 @@ impl State {
                 id,
                 seq,
                 tree,
+                gen_before,
                 text,
-            } => self.turn_tree(id, seq, tree, text),
+            } => self.turn_tree(id, seq, tree, gen_before, text),
             Cmd::Diff { id, turn, reply } => {
                 let _ = reply.send(self.diff(id, turn));
             }
@@ -718,15 +750,21 @@ impl State {
             // recibirla, en `turn_tree`.
             Some(snaps) => {
                 let tx = self.tx.clone();
+                let generation = self.rebase_gen.clone();
                 tokio::spawn(async move {
-                    let tree = tokio::task::spawn_blocking(move || snaps.take())
-                        .await
-                        .map_err(|e| e.to_string())
-                        .and_then(|r| r.map_err(|e| e.to_string()));
+                    let r = tokio::task::spawn_blocking(move || {
+                        snaps.take_marked(|| generation.load(std::sync::atomic::Ordering::SeqCst))
+                    })
+                    .await;
+                    let (gen_before, tree) = match r {
+                        Ok((g, t)) => (g, t.map_err(|e| e.to_string())),
+                        Err(e) => (0, Err(e.to_string())),
+                    };
                     let _ = tx.send(Cmd::TurnTree {
                         id,
                         seq,
                         tree,
+                        gen_before,
                         text,
                     });
                 });
@@ -736,7 +774,14 @@ impl State {
         true
     }
 
-    fn turn_tree(&mut self, id: AgentId, seq: u64, tree: Result<String, String>, text: String) {
+    fn turn_tree(
+        &mut self,
+        id: AgentId,
+        seq: u64,
+        tree: Result<String, String>,
+        gen_before: u64,
+        text: String,
+    ) {
         let Some(a) = self.agents.get_mut(&id) else {
             return;
         };
@@ -748,7 +793,12 @@ impl State {
         };
         let mut warn = None;
         match tree {
-            Ok(t) => a.tree = Some(t),
+            Ok(t) => {
+                a.tree = Some(t);
+                // Lo anotado antes de tomarla ya está en la instantánea, que es
+                // más reciente; lo posterior pudo escapársele.
+                a.rebase.retain(|_, (g, _)| *g > gen_before);
+            }
             Err(e) if !a.snap_warned => {
                 a.snap_warned = true;
                 warn = Some(format!(
@@ -990,7 +1040,10 @@ impl State {
             }
             None => (path.to_path_buf(), path.to_path_buf()),
         };
-        let rebased = a.rebase.get(&*key.to_string_lossy()).cloned();
+        let rebased = a
+            .rebase
+            .get(&*key.to_string_lossy())
+            .map(|(_, p)| p.clone());
         let already_mine = self.owners.owner_of(&key) == Some(name.as_str());
         if let Err(c) = self.owners.claim(&name, &key) {
             let text = format!(
@@ -1005,7 +1058,7 @@ impl State {
         if let Some(store) = &self.checkpoints {
             let written_already = match how {
                 Touch::Reported => true,
-                Touch::Gate(content) => std::fs::read(&abs).is_ok_and(|d| d == content),
+                Touch::Gate(content) => holds(&abs, content),
             };
             let base = match (written_already, &rebased, &self.snapshots, &tree) {
                 (false, ..) => Base::Disk,
@@ -1115,10 +1168,14 @@ impl State {
             .iter()
             .filter_map(|p| disk_prev(&root.join(p)).map(|v| (p.clone(), v)))
             .collect();
+        let g = self
+            .rebase_gen
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
         for o in others {
             if let Some(b) = self.agents.get_mut(&o) {
                 for (p, v) in &now {
-                    b.rebase.insert(p.clone(), v.clone());
+                    b.rebase.insert(p.clone(), (g, v.clone()));
                 }
             }
         }
@@ -1267,6 +1324,9 @@ impl State {
         if a.state == AgentState::Stopped {
             return Ok(());
         }
+        // Con un turno en vuelo, el proceso escribe hasta morir: la propiedad
+        // se suelta en `turn_done`, junto al sellado, cuando ya no puede.
+        let in_turn = a.prompted && matches!(a.state, AgentState::Running | AgentState::Paused);
         a.stopping = true;
         a.pending.clear();
         a.slot = false;
@@ -1278,7 +1338,9 @@ impl State {
             h.abort();
         }
         self.queue.retain(|q| *q != id);
-        self.owners.release_agent(&name);
+        if !in_turn {
+            self.owners.release_agent(&name);
+        }
         self.set_state(id, AgentState::Stopped);
         if let Some(d) = driver {
             // Un agente pausado no atiende SIGTERM hasta SIGCONT: lo cubre el driver.

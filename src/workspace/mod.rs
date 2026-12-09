@@ -15,6 +15,30 @@ pub mod fs_ops {
     pub use super::checkpoint::write_atomic;
 }
 
+/// Abre `path` para leer, sin seguir un enlace final ni bloquearse, y lo
+/// devuelve solo si es un archivo regular (comprobado sobre lo abierto: no
+/// cabe cambiarlo entre la comprobación y la lectura). Abrir una FIFO sin
+/// escritor de forma normal se queda esperando: congelaría al supervisor.
+pub(crate) fn open_regular(
+    path: &std::path::Path,
+) -> std::io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut opts,
+        nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW,
+    );
+    // Sin `O_NOFOLLOW`: el enlace se descarta antes (aquí no hay FIFO que temer).
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let f = opts.open(path)?;
+    let md = f.metadata()?;
+    Ok(md.is_file().then_some((f, md)))
+}
+
 #[cfg(test)]
 pub(crate) mod testutil {
     use std::path::{Path, PathBuf};

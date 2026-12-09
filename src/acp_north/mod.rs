@@ -565,6 +565,8 @@ impl North {
     ) -> Outcome {
         let mut started = false;
         let mut saw_running = false;
+        // Se mostró una pausa que aún no terminó.
+        let mut paused = false;
         let mut text = String::new();
         let mut ask_at: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let mut dialog: Option<(String, BoxFuture<'static, Option<bool>>)> = None;
@@ -581,12 +583,20 @@ impl North {
                         match self.state_of(id).await {
                             // Entre lo perdido pudo estar la pausa: hay que preguntar igual.
                             Some(AgentState::Paused) => {
+                                saw_running = true;
+                                if !std::mem::replace(&mut paused, true) {
+                                    send_text(cx, sid, "\n\n_⏸ pausado_\n\n".into());
+                                }
                                 if dialog.is_none() && ask_at.is_none() {
                                     ask_at = Some(Box::pin(tokio::time::sleep(PAUSE_ASK_AFTER)));
                                 }
                                 continue;
                             }
-                            Some(AgentState::Running | AgentState::Queued) => continue,
+                            Some(AgentState::Running) => {
+                                saw_running = true;
+                                continue;
+                            }
+                            Some(AgentState::Queued) => continue,
                             _ => break out(StopReason::EndTurn, false, text),
                         }
                     }
@@ -651,15 +661,19 @@ impl North {
                 }
                 Update::State { id: i, state } if i == id => match state {
                     AgentState::Paused => {
+                        paused = true;
                         send_text(cx, sid, "\n\n_⏸ pausado_\n\n".into());
                         ask_at = Some(Box::pin(tokio::time::sleep(PAUSE_ASK_AFTER)));
                     }
-                    AgentState::Running if saw_running => {
+                    AgentState::Running => {
+                        // Reanudado por cualquier vía: la pregunta pendiente sobra.
+                        saw_running = true;
                         ask_at = None;
                         settle_dialog(cx, sid, &mut dialog, ToolCallStatus::Completed);
-                        send_text(cx, sid, "\n\n_▶ reanudado_\n\n".into())
+                        if std::mem::take(&mut paused) {
+                            send_text(cx, sid, "\n\n_▶ reanudado_\n\n".into());
+                        }
                     }
-                    AgentState::Running => saw_running = true,
                     // El motivo ya llegó como aviso.
                     AgentState::Failed => break out(StopReason::EndTurn, false, text),
                     AgentState::Stopped => break out(StopReason::Cancelled, false, text),

@@ -87,8 +87,17 @@ impl Snapshots {
 
     /// Guarda el estado actual del proyecto y devuelve el id del árbol.
     pub fn take(&self) -> io::Result<String> {
+        self.take_marked(|| ()).1
+    }
+
+    /// Como [`take`](Self::take); `mark` corre justo antes de que git lea el
+    /// disco (tras esperar a otra toma en curso) y su valor vuelve con el
+    /// árbol: lo anterior a `mark` está en la instantánea.
+    pub fn take_marked<T>(&self, mark: impl FnOnce() -> T) -> (T, io::Result<String>) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        std::fs::create_dir_all(&self.wari)?;
+        if let Err(e) = std::fs::create_dir_all(&self.wari) {
+            return (mark(), Err(e));
+        }
         ignore_own_files(&self.wari);
         let index = self.wari.join(format!(
             "git-index-{}-{}",
@@ -101,15 +110,21 @@ impl Snapshots {
             .user_index
             .as_ref()
             .is_some_and(|u| std::fs::copy(u, &index).is_ok());
+        let marked = mark();
         let mut tree = self.write_tree(&index);
-        if tree.is_err() && seeded {
+        if seeded
+            && tree
+                .as_ref()
+                .is_err_and(|e| e.kind() != io::ErrorKind::TimedOut)
+        {
             // La semilla solo acelera: con conflictos sin resolver fuera del
-            // proyecto (o dañada) se repite desde un índice vacío.
+            // proyecto (o dañada) se repite desde un índice vacío. Tras un
+            // tope vencido no: duplicaría la espera.
             remove_index(&index);
             tree = self.write_tree(&index);
         }
         remove_index(&index);
-        tree
+        (marked, tree)
     }
 
     fn write_tree(&self, index: &Path) -> io::Result<String> {
@@ -240,26 +255,22 @@ fn git_status(root: &Path, args: &[&str], limit: Duration) -> io::Result<i32> {
 }
 
 /// Lanza la orden, lee sus salidas y la mata (con su grupo) si pasa de `limit`.
+/// También vence si, salida git, otro proceso (un filtro que heredó sus
+/// tuberías) las mantiene abiertas: los hilos lectores quedan sueltos.
 fn run(mut cmd: Command, limit: Duration) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let mut child = cmd.spawn()?;
-    let mut stdout = child.stdout.take().expect("stdout");
-    let mut stderr = child.stderr.take().expect("stderr");
-    let out = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = stdout.read_to_end(&mut v);
-        v
-    });
-    let err = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = stderr.read_to_end(&mut v);
-        v
-    });
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+    let out = reader(stdout);
+    let err = reader(stderr);
     let deadline = Instant::now() + limit;
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "git tardó demasiado");
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
         }
         if Instant::now() >= deadline {
+            // git sigue vivo: su grupo existe y es el suyo.
             #[cfg(unix)]
             let _ = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(child.id() as i32),
@@ -267,16 +278,31 @@ fn run(mut cmd: Command, limit: Duration) -> io::Result<(i32, Vec<u8>, Vec<u8>)>
             );
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "git tardó demasiado",
-            ));
+            return Err(timed_out());
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    let out = out.join().unwrap_or_default();
-    let err = err.join().unwrap_or_default();
+    // Tras recolectar a git no se señala a su grupo: el PGID pudo reutilizarse.
+    // Un margen mínimo: git pudo salir justo al vencer.
+    let left = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(200))
+    };
+    let out = out.recv_timeout(left()).map_err(|_| timed_out())?;
+    let err = err.recv_timeout(left()).map_err(|_| timed_out())?;
     Ok((status.code().unwrap_or(-1), out, err))
+}
+
+/// Lee `r` entero en un hilo; el resultado llega por el canal.
+fn reader(mut r: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = r.read_to_end(&mut v);
+        let _ = tx.send(v);
+    });
+    rx
 }
 
 #[cfg(test)]
@@ -442,6 +468,21 @@ mod tests {
             })
         );
         assert!(own_indexes(&r.join("app")).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_nieto_que_retiene_la_salida_no_cuelga() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 1 & echo hola"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let t0 = Instant::now();
+        let r = run(cmd, Duration::from_millis(300));
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     }
 
     #[cfg(unix)]
