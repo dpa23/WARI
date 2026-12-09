@@ -645,6 +645,13 @@ impl State {
         if let Some(since) = a.running_since.take() {
             a.usage.active += since.elapsed();
         }
+        // Si el turno terminó estando pausado (la señal llegó tarde), el grupo
+        // no debe quedar congelado en reposo: el siguiente turno se colgaría.
+        if a.state == AgentState::Paused
+            && let Some(d) = &a.driver
+        {
+            let _ = d.resume();
+        }
         a.slot = false;
         let name = a.spec.name.clone();
         let can_edit = a.spec.can_edit;
