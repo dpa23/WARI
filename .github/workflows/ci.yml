@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [main, rust-acp]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Verificación completa
+        shell: bash
+        run: |
+          set +e
+          scripts/check.sh > check.log 2>&1
+          code=$?
+          if [ "$code" -ne 0 ]; then
+            # Los logs del CI exigen sesión para leerse; las anotaciones son
+            # públicas y dejan ver por qué falló sin abrir el visor.
+            grep -nE '^(error|warning)(\[|:)|panicked at|^test .* FAILED|^ +--> ' check.log | head -10 | while IFS= read -r l; do echo "::error::${l:0:400}"; done
+            tail -10 check.log | while IFS= read -r l; do echo "::warning::${l:0:400}"; done
+          fi
+          cat check.log
+          exit "$code"
+
+  windows:
+    # En Windows solo compila: `proc` es un stub (ver docs/decisions.md).
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - run: cargo build
+      - run: cargo clippy -- -D warnings

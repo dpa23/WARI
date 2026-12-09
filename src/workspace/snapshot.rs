@@ -3,20 +3,27 @@
 //! `fs/write_text_file`, o antes de llamarlo).
 //!
 //! Al empezar cada turno se guarda el árbol de trabajo (seguidos y no
-//! ignorados) como un objeto árbol de git, con un índice propio
-//! (`.wari/git-index`): el índice, las ramas y el stash del usuario no
-//! cambian. Los objetos quedan sueltos en el repositorio y `git gc` los poda
-//! con el tiempo. Fuera de un repositorio no hay instantáneas.
+//! ignorados) como un objeto árbol de git, con un índice temporal propio
+//! (`.wari/git-index-<pid>-<n>`, sembrado con una copia del del usuario y
+//! borrado al terminar): el índice, las ramas y el stash del usuario no
+//! cambian, y dos WARI sobre el mismo repositorio no se pisan. Los objetos
+//! quedan sueltos en el repositorio y `git gc` los poda con el tiempo. Fuera
+//! de un repositorio no hay instantáneas.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// Tope para cualquier orden de git: un repositorio enorme no debe colgar un
+/// Tope para tomar una instantánea: un repositorio enorme no debe colgar un
 /// turno.
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Tope para leer de una instantánea. Corre dentro del supervisor: un filtro
+/// lento (LFS sin red) no debe congelarlo; al vencer se usa el disco.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Contenido de una ruta en una instantánea.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,10 +40,13 @@ pub struct Snapshots {
     root: PathBuf,
     /// Raíz del proyecto relativa a la del repositorio (`""` o `sub/dir/`).
     prefix: String,
-    index: PathBuf,
+    /// `.wari`, donde van los índices temporales.
+    wari: PathBuf,
     /// Índice del usuario, para sembrar el propio (caché de stat).
     user_index: Option<PathBuf>,
-    /// Serializa `take`: comparten índice.
+    /// Numera los índices temporales.
+    seq: AtomicU64,
+    /// Serializa `take` (no hace falta para la corrección: ahorra CPU).
     lock: Mutex<()>,
 }
 
@@ -47,6 +57,7 @@ impl Snapshots {
             root,
             &["rev-parse", "--is-inside-work-tree", "--show-prefix"],
             None,
+            GIT_TIMEOUT,
         )
         .ok()?;
         let text = String::from_utf8(out).ok()?;
@@ -55,15 +66,21 @@ impl Snapshots {
             return None;
         }
         let prefix = lines.next().unwrap_or("").to_string();
-        let user_index = git(root, &["rev-parse", "--git-path", "index"], None)
-            .ok()
-            .and_then(|o| String::from_utf8(o).ok())
-            .map(|p| root.join(p.trim()));
+        let user_index = git(
+            root,
+            &["rev-parse", "--git-path", "index"],
+            None,
+            GIT_TIMEOUT,
+        )
+        .ok()
+        .and_then(|o| String::from_utf8(o).ok())
+        .map(|p| root.join(p.trim()));
         Some(Snapshots {
             root: root.to_path_buf(),
             prefix,
-            index: root.join(".wari").join("git-index"),
+            wari: root.join(".wari"),
             user_index,
+            seq: AtomicU64::new(0),
             lock: Mutex::new(()),
         })
     }
@@ -71,27 +88,39 @@ impl Snapshots {
     /// Guarda el estado actual del proyecto y devuelve el id del árbol.
     pub fn take(&self) -> io::Result<String> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let wari = self.root.join(".wari");
-        std::fs::create_dir_all(&wari)?;
-        ignore_own_files(&wari);
-        if !self.index.exists()
-            && let Some(user) = &self.user_index
-        {
-            // Sembrar con el índice del usuario: los archivos sin cambios no
-            // se vuelven a leer.
-            let _ = std::fs::copy(user, &self.index);
+        std::fs::create_dir_all(&self.wari)?;
+        ignore_own_files(&self.wari);
+        let index = self.wari.join(format!(
+            "git-index-{}-{}",
+            std::process::id(),
+            self.seq.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Sembrar con el índice del usuario: los archivos sin cambios no se
+        // vuelven a leer.
+        let seeded = self
+            .user_index
+            .as_ref()
+            .is_some_and(|u| std::fs::copy(u, &index).is_ok());
+        let mut tree = self.write_tree(&index);
+        if tree.is_err() && seeded {
+            // La semilla solo acelera: con conflictos sin resolver fuera del
+            // proyecto (o dañada) se repite desde un índice vacío.
+            remove_index(&index);
+            tree = self.write_tree(&index);
         }
-        let index = Some(self.index.as_path());
-        if let Err(e) = git(
+        remove_index(&index);
+        tree
+    }
+
+    fn write_tree(&self, index: &Path) -> io::Result<String> {
+        let index = Some(index);
+        git(
             &self.root,
             &["add", "-A", "--ignore-errors", "--", ".", ":(exclude).wari"],
             index,
-        ) {
-            // Un índice propio dañado no debe impedir las siguientes.
-            let _ = std::fs::remove_file(&self.index);
-            return Err(e);
-        }
-        let out = git(&self.root, &["write-tree"], index)?;
+            GIT_TIMEOUT,
+        )?;
+        let out = git(&self.root, &["write-tree"], index, GIT_TIMEOUT)?;
         let tree = String::from_utf8_lossy(&out).trim().to_string();
         if tree.is_empty() || !tree.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(io::Error::other(format!("git write-tree: {tree:?}")));
@@ -108,6 +137,7 @@ impl Snapshots {
             &self.root,
             &["ls-tree", "-z", "--full-tree", tree, "--", &full],
             None,
+            READ_TIMEOUT,
         )?;
         let entry = String::from_utf8_lossy(&out);
         let Some(meta) = entry.split('\t').next().filter(|m| !m.is_empty()) else {
@@ -130,18 +160,31 @@ impl Snapshots {
             &self.root,
             &["cat-file", "--filters", &format!("{tree}:{full}")],
             None,
+            READ_TIMEOUT,
         )?;
         Ok(Some(Prev::File { bytes, executable }))
     }
 
     /// ¿Ignora git esta ruta (por patrones, esté o no seguida)?
     fn ignored(&self, rel: &str) -> io::Result<bool> {
-        match git_status(&self.root, &["check-ignore", "-q", "--no-index", "--", rel])? {
+        match git_status(
+            &self.root,
+            &["check-ignore", "-q", "--no-index", "--", rel],
+            READ_TIMEOUT,
+        )? {
             0 => Ok(true),
             1 => Ok(false),
             c => Err(io::Error::other(format!("git check-ignore: código {c}"))),
         }
     }
+}
+
+/// Borra un índice temporal y su cerrojo (git lo deja si muere a medias).
+fn remove_index(index: &Path) {
+    let _ = std::fs::remove_file(index);
+    let mut lock = index.as_os_str().to_owned();
+    lock.push(".lock");
+    let _ = std::fs::remove_file(PathBuf::from(lock));
 }
 
 /// `.wari/.gitignore` para que git no vea checkpoints ni el índice propio
@@ -170,12 +213,16 @@ fn command(root: &Path, args: &[&str], index: Option<&Path>) -> Command {
     if let Some(i) = index {
         cmd.env("GIT_INDEX_FILE", i);
     }
+    // Su propio grupo: al vencer el tope se matan también sus filtros
+    // (smudge, LFS), no solo git.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     cmd
 }
 
 /// Ejecuta git y devuelve su salida estándar (error si no sale con 0).
-fn git(root: &Path, args: &[&str], index: Option<&Path>) -> io::Result<Vec<u8>> {
-    let (code, out, err) = run(command(root, args, index))?;
+fn git(root: &Path, args: &[&str], index: Option<&Path>, limit: Duration) -> io::Result<Vec<u8>> {
+    let (code, out, err) = run(command(root, args, index), limit)?;
     if code == 0 {
         Ok(out)
     } else {
@@ -188,12 +235,12 @@ fn git(root: &Path, args: &[&str], index: Option<&Path>) -> io::Result<Vec<u8>> 
 }
 
 /// Ejecuta git y devuelve solo su código de salida.
-fn git_status(root: &Path, args: &[&str]) -> io::Result<i32> {
-    Ok(run(command(root, args, None))?.0)
+fn git_status(root: &Path, args: &[&str], limit: Duration) -> io::Result<i32> {
+    Ok(run(command(root, args, None), limit)?.0)
 }
 
-/// Lanza la orden, lee sus salidas y la mata si pasa de [`GIT_TIMEOUT`].
-fn run(mut cmd: Command) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
+/// Lanza la orden, lee sus salidas y la mata (con su grupo) si pasa de `limit`.
+fn run(mut cmd: Command, limit: Duration) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let mut child = cmd.spawn()?;
     let mut stdout = child.stdout.take().expect("stdout");
     let mut stderr = child.stderr.take().expect("stderr");
@@ -207,12 +254,17 @@ fn run(mut cmd: Command) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
         let _ = stderr.read_to_end(&mut v);
         v
     });
-    let deadline = Instant::now() + GIT_TIMEOUT;
+    let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
         }
         if Instant::now() >= deadline {
+            #[cfg(unix)]
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(child.id() as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::new(
@@ -238,7 +290,7 @@ mod tests {
 
     fn repo(tag: &str) -> TempDir {
         let t = TempDir::new(tag);
-        git(t.path(), &["init", "-q"], None).unwrap();
+        git(t.path(), &["init", "-q"], None, GIT_TIMEOUT).unwrap();
         t
     }
 
@@ -283,10 +335,16 @@ mod tests {
         // Ignorado: la instantánea no sabe; se usa el disco.
         assert_eq!(s.read(&tree, "ignorado.txt").unwrap(), None);
         // El índice del usuario no cambió: nada quedó preparado.
-        let staged = git(root, &["diff", "--cached", "--name-only"], None).unwrap();
+        let staged = git(
+            root,
+            &["diff", "--cached", "--name-only"],
+            None,
+            GIT_TIMEOUT,
+        )
+        .unwrap();
         assert!(staged.is_empty(), "{}", String::from_utf8_lossy(&staged));
         // Y git del usuario no ve los archivos de WARI.
-        let status = git(root, &["status", "--porcelain"], None).unwrap();
+        let status = git(root, &["status", "--porcelain"], None, GIT_TIMEOUT).unwrap();
         let status = String::from_utf8_lossy(&status);
         assert!(!status.contains("git-index"), "{status}");
     }
@@ -312,6 +370,78 @@ mod tests {
                 executable: false
             })
         );
+    }
+
+    /// git con identidad fija y sin firmas ni hooks del usuario.
+    fn g(root: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+        let mut all = vec![
+            "-c",
+            "user.name=wari",
+            "-c",
+            "user.email=wari@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ];
+        all.extend_from_slice(args);
+        git(root, &all, None, GIT_TIMEOUT)
+    }
+
+    fn own_indexes(root: &Path) -> Vec<String> {
+        std::fs::read_dir(root.join(".wari"))
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("git-index"))
+            .collect()
+    }
+
+    #[test]
+    fn no_deja_indices_propios() {
+        if !has_git() {
+            return;
+        }
+        let t = repo("snap-clean");
+        std::fs::write(t.path().join("a.txt"), "x").unwrap();
+        let s = Snapshots::open(t.path()).unwrap();
+        s.take().unwrap();
+        s.take().unwrap();
+        assert!(
+            own_indexes(t.path()).is_empty(),
+            "{:?}",
+            own_indexes(t.path())
+        );
+    }
+
+    #[test]
+    fn un_conflicto_sin_resolver_fuera_del_proyecto_no_impide_la_instantanea() {
+        if !has_git() {
+            return;
+        }
+        let t = repo("snap-merge");
+        let r = t.path();
+        std::fs::write(r.join("fuera.txt"), "base").unwrap();
+        std::fs::create_dir_all(r.join("app")).unwrap();
+        std::fs::write(r.join("app/m.txt"), "uno").unwrap();
+        g(r, &["add", "-A"]).unwrap();
+        g(r, &["commit", "-qm", "base"]).unwrap();
+        g(r, &["checkout", "-qb", "otra"]).unwrap();
+        std::fs::write(r.join("fuera.txt"), "otra").unwrap();
+        g(r, &["commit", "-qam", "otra"]).unwrap();
+        g(r, &["checkout", "-q", "-"]).unwrap();
+        std::fs::write(r.join("fuera.txt"), "principal").unwrap();
+        g(r, &["commit", "-qam", "principal"]).unwrap();
+        assert!(g(r, &["merge", "-q", "otra"]).is_err(), "debía chocar");
+        let s = Snapshots::open(&r.join("app")).unwrap();
+        let tree = s.take().unwrap();
+        assert_eq!(
+            s.read(&tree, "m.txt").unwrap(),
+            Some(Prev::File {
+                bytes: b"uno".to_vec(),
+                executable: false
+            })
+        );
+        assert!(own_indexes(&r.join("app")).is_empty());
     }
 
     #[cfg(unix)]

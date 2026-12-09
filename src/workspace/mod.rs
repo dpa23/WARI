@@ -1,7 +1,8 @@
 //! Espacio de trabajo compartido: propiedad de archivos entre agentes,
 //! checkpoints reversibles y detección de cambios en disco.
 //!
-//! Todo es un valor simple que posee un actor (sin `Arc`/`Mutex`); las
+//! Todo es un valor simple que posee un actor (sin `Arc`/`Mutex`), salvo
+//! `snapshot`, que se comparte con la tarea bloqueante que la toma. Las
 //! operaciones de disco son síncronas (usa `spawn_blocking` si hace falta).
 
 pub mod checkpoint;

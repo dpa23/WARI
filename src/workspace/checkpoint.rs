@@ -40,6 +40,9 @@ pub enum Base<'a> {
     /// La instantánea git del inicio del turno; si no sirve para la ruta
     /// (ignorada, enlace, …), el disco.
     Snapshot(&'a Snapshots, &'a str),
+    /// Un contenido ya conocido: lo que dejó otro agente al terminar su
+    /// turno, más reciente que la instantánea.
+    Prev(&'a Prev),
 }
 
 pub type Result<T> = std::result::Result<T, CheckpointError>;
@@ -213,8 +216,16 @@ impl CheckpointStore {
         }
         let from_tree = match base {
             Base::Snapshot(snaps, tree) => snaps.read(tree, &r.rel).ok().flatten(),
+            Base::Prev(p) => Some(p.clone()),
             Base::Disk => None,
         };
+        if from_tree.is_some() {
+            // Lo que hay ahora en la ruta debe poder compararse y restaurarse.
+            match fs::symlink_metadata(&r.abs) {
+                Ok(md) if !md.is_file() => return Err(CheckpointError::NotAFile(r.abs)),
+                _ => {}
+            }
+        }
         let rec = match from_tree {
             Some(Prev::Absent) => Record::absent(),
             Some(Prev::File { bytes, executable }) => {
@@ -227,7 +238,7 @@ impl CheckpointStore {
                 self.record_bytes(&dir, &r.rel, &bytes, mode)?
             }
             None => match fs::symlink_metadata(&r.abs) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Record::absent(),
+                Err(e) if is_absent(&e) => Record::absent(),
                 Err(e) => return Err(io_err("stat", &r.abs)(e)),
                 Ok(md) if !md.is_file() => return Err(CheckpointError::NotAFile(r.abs)),
                 Ok(md) => {
@@ -271,18 +282,30 @@ impl CheckpointStore {
         let Some(mut m) = load_manifest(&dir)? else {
             return Ok(());
         };
+        // Una entrada que no se puede leer (la ruta es ahora una carpeta) no
+        // impide sellar las demás; se informa la primera.
         let mut changed = false;
+        let mut first_err = None;
         for (rel, rec) in m.files.iter_mut() {
             if rec.written.is_none() {
-                let r = self.resolve(Path::new(rel), false)?;
-                rec.written = Some(state_of(&r.abs)?);
-                changed = true;
+                match self
+                    .resolve(Path::new(rel), false)
+                    .and_then(|r| state_of(&r.abs))
+                {
+                    Ok(state) => {
+                        rec.written = Some(state);
+                        changed = true;
+                    }
+                    Err(e) => {
+                        first_err.get_or_insert(e);
+                    }
+                }
             }
         }
         if changed {
             store_manifest(&dir, &m)?;
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Registra el contenido actual de `path` como "último escrito" por el
@@ -550,6 +573,10 @@ impl CheckpointStore {
                 Err(e) => return Err(io_err("resolver", &cur)(e)),
             }
         };
+        if !canon_parent.is_dir() {
+            // Bajo un archivo no puede haber nada.
+            return Err(CheckpointError::NotAFile(canon_parent));
+        }
         let mut abs = canon_parent;
         for t in tail.iter().rev() {
             abs.push(t);
@@ -570,6 +597,7 @@ impl CheckpointStore {
         }
         match fs::symlink_metadata(&abs) {
             Ok(md) if md.file_type().is_symlink() => return Err(CheckpointError::Symlink(abs)),
+            Err(e) if !is_absent(&e) => return Err(io_err("stat", &abs)(e)),
             _ => {}
         }
         Ok(Resolved {
@@ -601,7 +629,7 @@ fn hex_sha(bytes: &[u8]) -> String {
 /// SHA-256 del archivo en `abs` (sin cargarlo entero) o `Absent`.
 fn state_of(abs: &Path) -> Result<FileState> {
     match fs::symlink_metadata(abs) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(FileState::Absent),
+        Err(e) if is_absent(&e) => return Ok(FileState::Absent),
         Err(e) => return Err(io_err("stat", abs)(e)),
         Ok(md) if md.file_type().is_symlink() => {
             return Err(CheckpointError::Symlink(abs.to_path_buf()));
@@ -620,6 +648,14 @@ fn state_of(abs: &Path) -> Result<FileState> {
         h.update(&buf[..n]);
     }
     Ok(FileState::Sha256(hex::encode(h.finalize())))
+}
+
+/// La ruta no existe: no está, o una carpeta de su camino es un archivo.
+fn is_absent(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 #[cfg(unix)]
@@ -759,6 +795,84 @@ mod tests {
         assert_eq!(out[1].action, RevertAction::Deleted);
         assert_eq!(read(t.path(), "a.txt"), "antes");
         assert!(!b.exists());
+    }
+
+    #[test]
+    fn bajo_un_archivo_no_hay_rutas() {
+        let t = TempDir::new("cp-notdir");
+        let s = CheckpointStore::new(t.path());
+        write(t.path(), "src/main.rs", "fn main() {}");
+        let bajo = t.path().join("src/main.rs/foo.rs");
+        assert!(matches!(
+            s.save("oc", 1, &bajo),
+            Err(CheckpointError::NotAFile(_))
+        ));
+        assert!(matches!(
+            s.save_from("oc", 1, &bajo, Base::Prev(&Prev::Absent)),
+            Err(CheckpointError::NotAFile(_))
+        ));
+        assert!(s.list("oc", 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn una_carpeta_nueva_no_se_registra_como_archivo_ausente() {
+        let t = TempDir::new("cp-newdir");
+        let s = CheckpointStore::new(t.path());
+        fs::create_dir_all(t.path().join("src/nueva")).unwrap();
+        assert!(matches!(
+            s.save_from(
+                "oc",
+                1,
+                &t.path().join("src/nueva"),
+                Base::Prev(&Prev::Absent)
+            ),
+            Err(CheckpointError::NotAFile(_))
+        ));
+    }
+
+    #[test]
+    fn sellar_sigue_aunque_una_entrada_ya_no_sea_un_archivo() {
+        let t = TempDir::new("cp-seal-dir");
+        let s = CheckpointStore::new(t.path());
+        let a = write(t.path(), "a.txt", "antes");
+        let n = t.path().join("n");
+        s.save("oc", 1, &a).unwrap();
+        s.save("oc", 1, &n).unwrap();
+        fs::write(&a, "del agente").unwrap();
+        // El agente crea una carpeta donde se esperaba un archivo.
+        fs::create_dir_all(&n).unwrap();
+        assert!(matches!(s.seal("oc", 1), Err(CheckpointError::NotAFile(_))));
+        // a.txt quedó sellado: un cambio de terceros se detecta.
+        let list = s.list("oc", 1).unwrap();
+        assert!(
+            list.iter()
+                .find(|e| e.path == "a.txt")
+                .unwrap()
+                .written
+                .is_some()
+        );
+        assert!(
+            list.iter()
+                .find(|e| e.path == "n")
+                .unwrap()
+                .written
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn el_previo_conocido_manda_sobre_el_disco() {
+        let t = TempDir::new("cp-prev");
+        let s = CheckpointStore::new(t.path());
+        let a = write(t.path(), "a.txt", "del agente");
+        let prev = Prev::File {
+            bytes: b"de otro agente".to_vec(),
+            executable: false,
+        };
+        s.save_from("oc", 1, &a, Base::Prev(&prev)).unwrap();
+        s.seal("oc", 1).unwrap();
+        s.revert("oc", 1).unwrap();
+        assert_eq!(read(t.path(), "a.txt"), "de otro agente");
     }
 
     #[test]

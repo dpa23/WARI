@@ -138,10 +138,11 @@ pub async fn write_text_file(
     } else {
         root.join(&req.path)
     };
-    // La puerta devuelve la ruta canónica (dentro del proyecto), ya reclamada
-    // y con su copia previa guardada.
-    let grant = gate.write(&asked).await.map_err(internal)?;
     let bytes = req.content.clone().into_bytes();
+    // La puerta devuelve la ruta canónica (dentro del proyecto), ya reclamada
+    // y con su copia previa guardada. Ve el contenido para saber si el agente
+    // ya lo escribió por su cuenta.
+    let grant = gate.write(&asked, &bytes).await.map_err(internal)?;
     let (p, root) = (grant.path.clone(), root.to_path_buf());
     tokio::task::spawn_blocking(move || write_inside(&root, &p, &bytes))
         .await
@@ -151,17 +152,35 @@ pub async fn write_text_file(
     Ok(())
 }
 
-/// Escribe `path` creando las carpetas que falten, y comprueba que siguen
-/// dentro de `root` (una carpeta pudo cambiar por un enlace mientras tanto).
+/// Escribe `path` creando las carpetas que falten. Antes y después de
+/// crearlas comprueba que el camino sigue dentro de `root` y fuera de
+/// `.wari/`: una carpeta pudo cambiarse por un enlace después de la puerta.
 fn write_inside(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        let canon = parent.canonicalize()?;
-        if !canon.starts_with(root.canonicalize()?) {
-            return Err(std::io::Error::other("fuera del proyecto"));
+    let root = root.canonicalize()?;
+    let outside = || std::io::Error::other("fuera del proyecto");
+    let check = |dir: &Path| -> std::io::Result<PathBuf> {
+        let c = dir.canonicalize()?;
+        if c.is_dir() && c.starts_with(&root) && !c.starts_with(root.join(".wari")) {
+            Ok(c)
+        } else {
+            Err(outside())
         }
+    };
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(outside());
+    };
+    // El ancestro que ya existe, antes de crear nada.
+    let mut existing = parent;
+    while std::fs::symlink_metadata(existing).is_err() {
+        existing = existing.parent().ok_or_else(outside)?;
     }
-    crate::workspace::fs_ops::write_atomic(path, bytes)
+    check(existing)?;
+    std::fs::create_dir_all(parent)?;
+    let target = check(parent)?.join(name);
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other("el destino es un enlace simbólico"));
+    }
+    crate::workspace::fs_ops::write_atomic(&target, bytes)
 }
 
 /// Cuenta de tokens de un agente hijo, por turno.
@@ -334,6 +353,26 @@ mod tests {
         }
         std::fs::remove_file(outside).ok();
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escribir_no_crea_nada_fuera_ni_dentro_de_wari_por_un_enlace() {
+        let d = tmp("write-link");
+        let fuera = tmp("write-link-fuera");
+        std::fs::create_dir_all(d.join(".wari/checkpoints")).unwrap();
+        // Una carpeta del camino cambiada por un enlace tras la puerta.
+        std::os::unix::fs::symlink(&fuera, d.join("sub")).unwrap();
+        assert!(write_inside(&d, &d.join("sub/nueva/x.rs"), b"x").is_err());
+        assert!(!fuera.join("nueva").exists(), "creó carpetas fuera");
+        std::os::unix::fs::symlink(d.join(".wari"), d.join("w")).unwrap();
+        assert!(write_inside(&d, &d.join("w/checkpoints/m.json"), b"x").is_err());
+        assert!(!d.join(".wari/checkpoints/m.json").exists());
+        // Lo normal: crea las carpetas que faltan.
+        write_inside(&d, &d.join("src/a/b.rs"), b"hola").unwrap();
+        assert_eq!(std::fs::read(d.join("src/a/b.rs")).unwrap(), b"hola");
+        std::fs::remove_dir_all(d).ok();
+        std::fs::remove_dir_all(fuera).ok();
     }
 
     #[test]

@@ -574,11 +574,11 @@ async fn la_puerta_de_escritura_solo_abre_dentro_del_proyecto_y_del_turno() {
     let a = h.submit(spec("a"), "x").await.unwrap();
     until(&h, a, AgentState::Running).await;
     let gate = l.gates.lock().unwrap()[0].clone();
-    let g = gate.write(&dir.join("a.txt")).await.unwrap();
+    let g = gate.write(&dir.join("a.txt"), b"nuevo").await.unwrap();
     assert_eq!((g.path, g.turn), (dir.join("a.txt"), 1));
     // Relativa: del proyecto.
     assert_eq!(
-        gate.write(std::path::Path::new("b.txt"))
+        gate.write(std::path::Path::new("b.txt"), b"nuevo")
             .await
             .unwrap()
             .path,
@@ -589,20 +589,24 @@ async fn la_puerta_de_escritura_solo_abre_dentro_del_proyecto_y_del_turno() {
         dir.join("../fuera.txt"),
         dir.join(".wari/config.json"),
     ] {
-        assert!(gate.write(&fuera).await.is_err(), "{}", fuera.display());
+        assert!(
+            gate.write(&fuera, b"nuevo").await.is_err(),
+            "{}",
+            fuera.display()
+        );
     }
     // Symlink dentro del proyecto que apunta fuera: no.
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("/etc", dir.join("etc")).unwrap();
-        assert!(gate.write(&dir.join("etc/passwd")).await.is_err());
+        assert!(gate.write(&dir.join("etc/passwd"), b"nuevo").await.is_err());
     }
     // Sin turno en curso, la puerta está cerrada.
     l.probes.lock().unwrap()[0].release.notify_one();
     until(&h, a, AgentState::Idle).await;
-    assert!(gate.write(&dir.join("a.txt")).await.is_err());
+    assert!(gate.write(&dir.join("a.txt"), b"nuevo").await.is_err());
     h.stop(a).await.unwrap();
-    assert!(gate.write(&dir.join("a.txt")).await.is_err());
+    assert!(gate.write(&dir.join("a.txt"), b"nuevo").await.is_err());
     h.shutdown().await;
     std::fs::remove_dir_all(dir).ok();
 }
@@ -621,10 +625,109 @@ async fn si_falla_el_checkpoint_no_queda_reclamado() {
         (g[0].clone(), g[1].clone())
     };
     // `x` es una carpeta: el checkpoint falla y a no debe quedarse con ella.
-    assert!(ga.write(&dir.join("x")).await.is_err());
+    assert!(ga.write(&dir.join("x"), b"nuevo").await.is_err());
     std::fs::remove_dir(dir.join("x")).unwrap();
-    gb.write(&dir.join("x")).await.unwrap();
+    gb.write(&dir.join("x"), b"nuevo").await.unwrap();
     assert_eq!(state_of(&h, b).await, AgentState::Running, "sin choque");
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Supervisor con proyecto y dos agentes corriendo; devuelve sus puertas.
+async fn two_running(
+    dir: &std::path::Path,
+) -> (Handle, Arc<FakeLauncher>, AgentId, AgentId, Gate, Gate) {
+    let (h, l) = sup_full(vec![], 2, None, Some(dir.to_path_buf()));
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    let b = h.submit(spec("b"), "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    until(&h, b, AgentState::Running).await;
+    // El prompt sale tras la instantánea: con él, el turno ya la tiene.
+    for _ in 0..500 {
+        let ready = {
+            let p = l.probes.lock().unwrap();
+            p.len() == 2 && p.iter().all(|p| p.turns.load(Ordering::SeqCst) == 1)
+        };
+        if ready {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (ga, gb) = {
+        let g = l.gates.lock().unwrap();
+        (g[0].clone(), g[1].clone())
+    };
+    (h, l, a, b, ga, gb)
+}
+
+fn git_init(dir: &std::path::Path) -> bool {
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[tokio::test]
+async fn lo_que_deja_otro_agente_al_terminar_es_el_previo() {
+    let dir = tmp("rebase");
+    let f = dir.join("a.txt");
+    std::fs::write(&f, "v0").unwrap();
+    let (h, l, a, b, ga, _gb) = two_running(&dir).await;
+    // a escribe por la puerta y termina.
+    let g = ga.write(&f, b"de a").await.unwrap();
+    std::fs::write(&f, "de a").unwrap();
+    ga.written(&g);
+    l.probes.lock().unwrap()[0].release.notify_one();
+    until(&h, a, AgentState::Idle).await;
+    // b, que empezó antes, escribe por su cuenta y lo informa después.
+    std::fs::write(&f, "de b").unwrap();
+    let tx = l.probes.lock().unwrap()[1]
+        .events
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap();
+    tx.send(TurnEvent::Edit { path: f.clone() }).unwrap();
+    for _ in 0..200 {
+        if h.diff(b, None).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, b, AgentState::Idle).await;
+    // Revertir a b deja lo de a, no lo del inicio del turno de b.
+    h.revert(b, None, false).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "de a");
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn por_la_puerta_el_previo_es_el_disco_salvo_que_el_agente_ya_escribiera() {
+    let dir = tmp("puerta-previo");
+    if !git_init(&dir) {
+        return; // sin git
+    }
+    let (f1, f2) = (dir.join("uno.txt"), dir.join("dos.txt"));
+    std::fs::write(&f1, "v0").unwrap();
+    std::fs::write(&f2, "v0").unwrap();
+    let (h, l, _a, b, _ga, gb) = two_running(&dir).await;
+    // El autor cambia uno.txt en pleno turno; b lo reescribe por la puerta.
+    std::fs::write(&f1, "del autor").unwrap();
+    let g = gb.write(&f1, b"de b").await.unwrap();
+    std::fs::write(&f1, "de b").unwrap();
+    gb.written(&g);
+    // dos.txt: b lo escribe por su cuenta y después llama a la puerta (opencode).
+    std::fs::write(&f2, "de b").unwrap();
+    let g = gb.write(&f2, b"de b").await.unwrap();
+    gb.written(&g);
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, b, AgentState::Idle).await;
+    h.revert(b, None, false).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&f1).unwrap(), "del autor");
+    assert_eq!(std::fs::read_to_string(&f2).unwrap(), "v0");
     h.shutdown().await;
     std::fs::remove_dir_all(dir).ok();
 }

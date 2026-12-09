@@ -16,7 +16,7 @@ use super::{
 };
 use crate::workspace::checkpoint::{Base, CheckpointStore, DiffEntry, RevertedFile};
 use crate::workspace::owner::OwnerTable;
-use crate::workspace::snapshot::Snapshots;
+use crate::workspace::snapshot::{Prev, Snapshots};
 
 #[derive(Debug, Clone)]
 pub struct SupervisorConfig {
@@ -100,6 +100,9 @@ enum Cmd {
     GateWrite {
         id: AgentId,
         path: std::path::PathBuf,
+        /// Lo que se va a escribir: si ya está en disco, el agente lo
+        /// escribió por su cuenta.
+        content: Vec<u8>,
         reply: oneshot::Sender<Result<Grant, String>>,
     },
     Shutdown {
@@ -256,6 +259,19 @@ struct Agent {
     snap_warned: bool,
     /// Número del último lanzamiento (ver `Cmd::Launched`).
     launch_seq: u64,
+    /// Lo que otros agentes dejaron en sus archivos al terminar un turno
+    /// durante el de este (o lo que dejó un revert): es el contenido previo
+    /// de esas rutas, más reciente que la instantánea. Ruta relativa.
+    rebase: HashMap<String, Prev>,
+}
+
+/// Cómo se entera el supervisor de que un agente toca un archivo.
+#[derive(Clone, Copy)]
+enum Touch<'a> {
+    /// Lo informó en una herramienta: puede haberlo escrito ya.
+    Reported,
+    /// Pide escribir `content` por `fs/write_text_file`.
+    Gate(&'a [u8]),
 }
 
 /// Permiso de escritura concedido por la puerta.
@@ -276,15 +292,17 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// Reclama el archivo y guarda su checkpoint. Devuelve dónde escribir y
-    /// en qué turno; `Err` es el motivo de la negativa (choque con otro
-    /// agente, archivo fuera del proyecto, agente parado, …).
-    pub async fn write(&self, path: &std::path::Path) -> Result<Grant, String> {
+    /// Reclama el archivo y guarda su checkpoint antes de escribir
+    /// `content`. Devuelve dónde escribir y en qué turno; `Err` es el motivo
+    /// de la negativa (choque con otro agente, archivo fuera del proyecto,
+    /// agente parado, …).
+    pub async fn write(&self, path: &std::path::Path, content: &[u8]) -> Result<Grant, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(Cmd::GateWrite {
                 id: self.id,
                 path: path.to_path_buf(),
+                content: content.to_vec(),
                 reply,
             })
             .map_err(|_| "el supervisor está cerrado".to_string())?;
@@ -303,6 +321,33 @@ impl Gate {
 }
 
 pub struct Supervisor;
+
+/// Contenido de `path` en disco como contenido previo (`None` si no es un
+/// archivo regular).
+fn disk_prev(path: &std::path::Path) -> Option<Prev> {
+    match std::fs::symlink_metadata(path) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Some(Prev::Absent)
+        }
+        Ok(md) if md.is_file() => {
+            #[cfg(unix)]
+            let executable = {
+                use std::os::unix::fs::PermissionsExt;
+                md.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let executable = false;
+            let bytes = std::fs::read(path).ok()?;
+            Some(Prev::File { bytes, executable })
+        }
+        _ => None,
+    }
+}
 
 /// Identificador de esta ejecución del supervisor. Los nombres de agente se
 /// repiten entre ejecuciones (`opencode.1`); los checkpoints no deben.
@@ -468,8 +513,13 @@ impl State {
             } => {
                 let _ = reply.send(self.revert(id, turn, force));
             }
-            Cmd::GateWrite { id, path, reply } => {
-                let _ = reply.send(self.gate_write(id, &path));
+            Cmd::GateWrite {
+                id,
+                path,
+                content,
+                reply,
+            } => {
+                let _ = reply.send(self.gate_write(id, &path, &content));
             }
             Cmd::Shutdown { .. } => unreachable!("se atiende en run"),
         }
@@ -521,6 +571,7 @@ impl State {
             cancel_pending: false,
             snap_warned: false,
             launch_seq: 0,
+            rebase: HashMap::new(),
         };
         self.agents.insert(id, agent);
         self.emit(Update::State {
@@ -655,6 +706,7 @@ impl State {
         a.tree = None;
         a.prompted = false;
         a.cancel_pending = false;
+        a.rebase.clear();
         let seq = a.seq;
         let left = a.usage.time_left(&a.spec.budget);
         self.set_state(id, AgentState::Running);
@@ -873,7 +925,7 @@ impl State {
         if let Some(path) = touched {
             // Los errores (fuera del proyecto, no es un archivo) no detienen
             // al agente; un choque ya pausa y avisa dentro de `touch`.
-            let _ = self.touch(id, &path);
+            let _ = self.touch(id, &path, Touch::Reported);
         }
         if let Some(e) = over {
             self.exceed(id, e);
@@ -886,7 +938,12 @@ impl State {
 
     /// Antes de que un agente escriba: propiedad y copia previa. Devuelve la
     /// ruta canónica en la que escribir.
-    fn gate_write(&mut self, id: AgentId, path: &std::path::Path) -> Result<Grant, String> {
+    fn gate_write(
+        &mut self,
+        id: AgentId,
+        path: &std::path::Path,
+        content: &[u8],
+    ) -> Result<Grant, String> {
         let Some(a) = self.agents.get(&id) else {
             return Err("agente desconocido".into());
         };
@@ -897,14 +954,24 @@ impl State {
             return Err("sin proyecto: WARI no escribe fuera de un proyecto".into());
         }
         let turn = a.usage.turns;
-        self.touch(id, path).map(|path| Grant { path, turn })
+        self.touch(id, path, Touch::Gate(content))
+            .map(|path| Grant { path, turn })
     }
 
     /// El agente toca `path` en su turno: lo reclama y guarda su contenido
-    /// previo en el checkpoint del turno (de la instantánea del inicio del
-    /// turno si la hay). Un choque con otro dueño pausa y avisa. Devuelve la
-    /// ruta canónica.
-    fn touch(&mut self, id: AgentId, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    /// previo en el checkpoint del turno. Un choque con otro dueño pausa y
+    /// avisa. Devuelve la ruta canónica.
+    ///
+    /// El contenido previo es el del disco si el agente aún no escribió (pide
+    /// escribir algo distinto de lo que hay); si pudo escribir ya, lo que
+    /// dejó otro agente después del inicio del turno o, si no, la instantánea
+    /// del inicio del turno.
+    fn touch(
+        &mut self,
+        id: AgentId,
+        path: &std::path::Path,
+        how: Touch<'_>,
+    ) -> Result<std::path::PathBuf, String> {
         let Some(a) = self.agents.get_mut(&id) else {
             return Err("agente desconocido".into());
         };
@@ -923,6 +990,7 @@ impl State {
             }
             None => (path.to_path_buf(), path.to_path_buf()),
         };
+        let rebased = a.rebase.get(&*key.to_string_lossy()).cloned();
         let already_mine = self.owners.owner_of(&key) == Some(name.as_str());
         if let Err(c) = self.owners.claim(&name, &key) {
             let text = format!(
@@ -935,8 +1003,14 @@ impl State {
             return Err(text);
         }
         if let Some(store) = &self.checkpoints {
-            let base = match (&self.snapshots, &tree) {
-                (Some(s), Some(t)) => Base::Snapshot(s, t),
+            let written_already = match how {
+                Touch::Reported => true,
+                Touch::Gate(content) => std::fs::read(&abs).is_ok_and(|d| d == content),
+            };
+            let base = match (written_already, &rebased, &self.snapshots, &tree) {
+                (false, ..) => Base::Disk,
+                (true, Some(p), ..) => Base::Prev(p),
+                (true, None, Some(s), Some(t)) => Base::Snapshot(s, t),
                 _ => Base::Disk,
             };
             if let Err(e) = store.save_from(&name, turn, &abs, base) {
@@ -993,7 +1067,7 @@ impl State {
     }
 
     fn revert(
-        &self,
+        &mut self,
         id: AgentId,
         turn: Option<u32>,
         force: bool,
@@ -1011,7 +1085,43 @@ impl State {
         } else {
             store.revert(&name, turn)
         };
-        r.map(|files| (turn, files)).map_err(|e| e.to_string())
+        let files = r.map_err(|e| e.to_string())?;
+        let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+        self.rebase_others(id, &paths);
+        Ok((turn, files))
+    }
+
+    /// `id` acaba de cambiar `paths` (terminó un turno o se revirtió): para
+    /// los demás agentes con turno en curso, lo que hay ahora es el contenido
+    /// previo de esas rutas, no lo de su instantánea.
+    fn rebase_others(&mut self, id: AgentId, paths: &[String]) {
+        let Some(root) = self.checkpoints.as_ref().map(|s| s.root().to_path_buf()) else {
+            return;
+        };
+        let others: Vec<AgentId> = self
+            .agents
+            .iter()
+            .filter(|(o, b)| {
+                **o != id
+                    && !b.stopping
+                    && matches!(b.state, AgentState::Running | AgentState::Paused)
+            })
+            .map(|(o, _)| *o)
+            .collect();
+        if others.is_empty() || paths.is_empty() {
+            return;
+        }
+        let now: Vec<(String, Prev)> = paths
+            .iter()
+            .filter_map(|p| disk_prev(&root.join(p)).map(|v| (p.clone(), v)))
+            .collect();
+        for o in others {
+            if let Some(b) = self.agents.get_mut(&o) {
+                for (p, v) in &now {
+                    b.rebase.insert(p.clone(), v.clone());
+                }
+            }
+        }
     }
 
     fn turn_done(&mut self, id: AgentId, seq: u64, end: TurnEnd) {
@@ -1048,6 +1158,15 @@ impl State {
         {
             self.notice(id, NoticeKind::Error, format!("checkpoint: {e}"));
         }
+        let touched = self
+            .checkpoints
+            .as_ref()
+            .and_then(|s| s.list(&name, turn).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.path)
+            .collect::<Vec<_>>();
+        self.rebase_others(id, &touched);
         // Avisos antes de `TurnEnded` y del estado: quien sigue el turno deja
         // de escuchar en cuanto los ve.
         if !stopping {

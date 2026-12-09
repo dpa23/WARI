@@ -557,9 +557,14 @@ impl North {
                         // turno, no volverá a llegar.
                         send_text(cx, sid, format!("\n\n_(se perdieron {n} eventos)_\n\n"));
                         match self.state_of(id).await {
-                            Some(AgentState::Running | AgentState::Paused | AgentState::Queued) => {
+                            // Entre lo perdido pudo estar la pausa: hay que preguntar igual.
+                            Some(AgentState::Paused) => {
+                                if dialog.is_none() && ask_at.is_none() {
+                                    ask_at = Some(Box::pin(tokio::time::sleep(PAUSE_ASK_AFTER)));
+                                }
                                 continue;
                             }
+                            Some(AgentState::Running | AgentState::Queued) => continue,
                             _ => break out(StopReason::EndTurn, false, text),
                         }
                     }
@@ -582,7 +587,17 @@ impl North {
                         Some(false) => {
                             let _ = self.handle.cancel(id).await;
                         }
-                        None => {}
+                        // Sin respuesta (Zed canceló el turno o no admite la
+                        // pregunta): nadie podría reanudarlo, el turno se
+                        // quedaría colgado.
+                        None => {
+                            send_text(
+                                cx,
+                                sid,
+                                "\n\n_(sin respuesta a la pausa: se cancela el turno)_\n\n".into(),
+                            );
+                            let _ = self.handle.cancel(id).await;
+                        }
                     }
                     continue;
                 }
@@ -673,8 +688,8 @@ async fn maybe_dialog(d: &mut Option<(String, BoxFuture<'static, Option<bool>>)>
 }
 
 /// Pregunta en Zed qué hacer con un agente pausado: `Some(true)` reanudar,
-/// `Some(false)` cancelar el turno, `None` sin respuesta. Devuelve también el
-/// id de la llamada que lo muestra.
+/// `Some(false)` cancelar el turno, `None` sin respuesta (cancelada o con
+/// error). Devuelve también el id de la llamada que lo muestra.
 fn pause_dialog(
     cx: &ConnectionTo<Client>,
     sid: &SessionId,
