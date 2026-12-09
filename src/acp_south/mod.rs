@@ -98,6 +98,9 @@ fn last_lines(s: &str, n: usize) -> String {
 /// Lanza agentes hijos según el registro de perfiles.
 pub struct SouthLauncher {
     pub registry: Registry,
+    /// Ejecutable de WARI para envolver a cada hijo en `__guard` (ver
+    /// `proc::guard`). `None` lanza el agente directamente.
+    pub guard: Option<PathBuf>,
     pub cwd: PathBuf,
     pub permissions: PermissionPolicy,
 }
@@ -105,32 +108,40 @@ pub struct SouthLauncher {
 impl Launcher for SouthLauncher {
     fn launch(
         &self,
-        _id: AgentId,
+        id: AgentId,
         spec: &AgentSpec,
         gate: Gate,
     ) -> BoxFuture<'static, Result<Arc<dyn Driver>, String>> {
         let profile = self.registry.get(&spec.profile).cloned();
         let cwd = self.cwd.clone();
         let permissions = self.permissions.clone();
+        let guard = self.guard.clone();
         let profile_name = spec.profile.clone();
         Box::pin(async move {
             let profile = profile.ok_or_else(|| format!("perfil desconocido: {profile_name}"))?;
-            let mut process = Process::spawn(profile.spec(Some(cwd.clone())))
-                .map_err(|e| format!("{}: {e}", profile.program))?;
+            let mut pspec = profile.spec(Some(cwd.clone()));
+            if let Some(g) = &guard {
+                pspec.args.insert(
+                    0,
+                    std::mem::replace(&mut pspec.program, g.display().to_string()),
+                );
+                pspec.args.insert(0, "__guard".to_string());
+            }
+            let mut process =
+                Process::spawn(pspec).map_err(|e| format!("{}: {e}", profile.program))?;
             let stdin = process.take_stdin().ok_or("sin stdin")?;
             let stdout = process.take_stdout().ok_or("sin stdout")?;
             let process = Arc::new(process);
             let (orders, rx) = mpsc::unbounded_channel();
             let (ready_tx, ready_rx) = oneshot::channel();
-            tokio::spawn(run_session(
-                stdin,
-                stdout,
+            let pipes = Pipes { stdin, stdout };
+            let ctx = SessionCtx {
+                id,
                 cwd,
-                rx,
                 gate,
                 permissions,
-                ready_tx,
-            ));
+            };
+            tokio::spawn(run_session(ctx, pipes, rx, ready_tx));
             match ready_rx.await {
                 Ok(Ok(())) => Ok(Arc::new(AcpDriver { process, orders }) as Arc<dyn Driver>),
                 Ok(Err(e)) => {
@@ -161,15 +172,33 @@ impl Launcher for SouthLauncher {
 /// Canal por el que las notificaciones de sesión llegan al turno en curso.
 type TurnSlot = Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>;
 
-async fn run_session(
+/// Pipes del hijo que hacen de transporte ACP.
+struct Pipes {
     stdin: tokio::process::ChildStdin,
     stdout: tokio::process::ChildStdout,
+}
+
+/// Lo que la sesión necesita saber del agente y de su supervisor.
+struct SessionCtx {
+    id: AgentId,
     cwd: PathBuf,
-    mut orders: mpsc::UnboundedReceiver<Order>,
     gate: Gate,
     permissions: PermissionPolicy,
+}
+
+async fn run_session(
+    ctx: SessionCtx,
+    pipes: Pipes,
+    mut orders: mpsc::UnboundedReceiver<Order>,
     ready: oneshot::Sender<Result<(), String>>,
 ) {
+    let SessionCtx {
+        id,
+        cwd,
+        gate,
+        permissions,
+    } = ctx;
+    let Pipes { stdin, stdout } = pipes;
     let slot: TurnSlot = Arc::default();
     let usage = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (slot_n, usage_n) = (slot.clone(), usage.clone());
@@ -193,7 +222,7 @@ async fn run_session(
         )
         .on_receive_request(
             async move |req: RequestPermissionRequest, responder, _cx| {
-                responder.respond(permissions.decide(&req).await)
+                responder.respond(permissions.decide(id, &req).await)
             },
             agent_client_protocol::on_receive_request!(),
         )

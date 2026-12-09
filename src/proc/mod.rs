@@ -20,6 +20,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(unix)]
+pub mod guard;
+#[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 pub use unix::Process;

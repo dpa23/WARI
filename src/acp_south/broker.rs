@@ -12,7 +12,7 @@ use agent_client_protocol::v1::schema::{
     SelectedPermissionOutcome, SessionUpdate, ToolKind,
 };
 
-use crate::orch::{BoxFuture, Gate, TurnEvent};
+use crate::orch::{AgentId, BoxFuture, Gate, TurnEvent};
 
 /// Qué hacer con `session/request_permission` de un hijo.
 #[derive(Clone)]
@@ -24,7 +24,10 @@ pub enum PermissionPolicy {
     /// Reenviar a quien manda (Zed, por la cara norte).
     Forward(
         Arc<
-            dyn Fn(RequestPermissionRequest) -> BoxFuture<'static, RequestPermissionResponse>
+            dyn Fn(
+                    AgentId,
+                    RequestPermissionRequest,
+                ) -> BoxFuture<'static, RequestPermissionResponse>
                 + Send
                 + Sync,
         >,
@@ -32,9 +35,13 @@ pub enum PermissionPolicy {
 }
 
 impl PermissionPolicy {
-    pub async fn decide(&self, req: &RequestPermissionRequest) -> RequestPermissionResponse {
+    pub async fn decide(
+        &self,
+        id: AgentId,
+        req: &RequestPermissionRequest,
+    ) -> RequestPermissionResponse {
         match self {
-            PermissionPolicy::Forward(f) => f(req.clone()).await,
+            PermissionPolicy::Forward(f) => f(id, req.clone()).await,
             PermissionPolicy::AllowOnce => pick(req, &[PermissionOptionKind::AllowOnce]),
             PermissionPolicy::Deny => pick(
                 req,

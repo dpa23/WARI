@@ -5,6 +5,8 @@ async fn main() -> ExitCode {
     // stdout es el canal ACP: los logs van siempre a stderr.
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(unix)]
+        Some("__guard") => ExitCode::from(wari::proc::guard::run(&args[1..]).clamp(0, 255) as u8),
         Some("acp") => {
             let echo = args.iter().any(|a| a == "--echo");
             let r = if echo {

@@ -23,6 +23,7 @@ fn sup(dir: &std::path::Path, policy: PermissionPolicy) -> Handle {
     ));
     let launcher = Arc::new(SouthLauncher {
         registry,
+        guard: Some(env!("CARGO_BIN_EXE_wari").into()),
         cwd: dir.to_path_buf(),
         permissions: policy,
     });
