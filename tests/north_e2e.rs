@@ -70,6 +70,20 @@ async fn session_full(
     option: PermissionOptionKind,
     abrupt: bool,
 ) -> Transcript {
+    session_answers(dir, cwd, prompts, &[option], abrupt).await
+}
+
+/// Responde a cada permiso con la siguiente opción de `answers`; cuando
+/// queda una sola, la repite.
+async fn session_answers(
+    dir: &std::path::Path,
+    cwd: &std::path::Path,
+    prompts: &[&str],
+    answers: &[PermissionOptionKind],
+    abrupt: bool,
+) -> Transcript {
+    let answers: Arc<Mutex<std::collections::VecDeque<PermissionOptionKind>>> =
+        Arc::new(Mutex::new(answers.iter().copied().collect()));
     let mut child = Command::new(env!("CARGO_BIN_EXE_wari"))
         .args(["acp"])
         .current_dir(dir)
@@ -117,10 +131,18 @@ async fn session_full(
                         .lock()
                         .unwrap()
                         .push(req.tool_call.tool_call_id.0.to_string());
+                    let want = {
+                        let mut q = answers.lock().unwrap();
+                        if q.len() > 1 {
+                            q.pop_front().unwrap()
+                        } else {
+                            q[0]
+                        }
+                    };
                     let id = req
                         .options
                         .iter()
-                        .find(|o| o.kind == option)
+                        .find(|o| o.kind == want)
                         .map(|o| o.option_id.clone());
                     responder.respond(RequestPermissionResponse::new(match id {
                         Some(id) => {
@@ -674,4 +696,49 @@ async fn una_sesion_de_otra_carpeta_avisa_una_vez() {
     assert!(t.texts[0].contains("WARI supervisa"), "{}", t.texts[0]);
     assert!(t.texts[0].contains("Instalados"), "{}", t.texts[0]);
     assert!(!t.texts[1].contains("WARI supervisa"), "{}", t.texts[1]);
+}
+
+/// Un pipeline de tres pasos: el primer gate sigue y el segundo responde
+/// `second` (revertir o parar).
+async fn three_steps(tag: &str, second: PermissionOptionKind) -> (std::path::PathBuf, String) {
+    let d = project(tag, "allow");
+    std::fs::write(d.join("a.txt"), "antes").unwrap();
+    let p = serde_json::json!({
+        "name": "tres",
+        "steps": [
+            {"name": "uno", "agent": "echo", "prompt": "write a.txt {{input}}"},
+            {"name": "dos", "agent": "echo", "prompt": "write b.txt de dos"},
+            {"name": "tres", "agent": "echo", "prompt": "ping {{prev}}"}
+        ]
+    });
+    std::fs::write(d.join(".wari/pipeline.json"), p.to_string()).unwrap();
+    let t = session_answers(
+        &d,
+        &d,
+        &["/wari pipeline nuevo"],
+        &[PermissionOptionKind::AllowOnce, second],
+        false,
+    )
+    .await;
+    (d, t.texts[0].clone())
+}
+
+#[tokio::test]
+async fn pipeline_de_tres_pasos_revertir_en_el_segundo_gate() {
+    let (d, t) = three_steps("tres-revertir", PermissionOptionKind::RejectOnce).await;
+    // El paso 1 queda; el 2 se deshace; el 3 no corre.
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "nuevo");
+    assert!(!d.join("b.txt").exists(), "{t}");
+    assert!(t.contains("Revertido el turno 1"), "{t}");
+    assert!(!t.contains("pong"), "{t}");
+}
+
+#[tokio::test]
+async fn pipeline_de_tres_pasos_rechazar_en_el_segundo_gate() {
+    let (d, t) = three_steps("tres-parar", PermissionOptionKind::RejectAlways).await;
+    // Rechazar para sin deshacer: los pasos 1 y 2 quedan, el 3 no corre.
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "nuevo");
+    assert_eq!(std::fs::read_to_string(d.join("b.txt")).unwrap(), "de dos");
+    assert!(t.contains("Pipeline detenido por el usuario"), "{t}");
+    assert!(!t.contains("pong"), "{t}");
 }
