@@ -135,11 +135,24 @@ enum Cmd {
     },
 }
 
-/// Asa clonable hacia el supervisor.
+/// Asa clonable hacia el supervisor. Al soltarse la última copia, el
+/// supervisor cierra como con [`shutdown`](Self::shutdown): no deja procesos.
 #[derive(Clone)]
 pub struct Handle {
     tx: mpsc::UnboundedSender<Cmd>,
     updates: broadcast::Sender<Update>,
+    _last: Arc<LastHandle>,
+}
+
+/// Pide el cierre cuando se suelta la última asa. Las puertas de escritura
+/// no cuentan: viven dentro de los drivers que el propio supervisor posee.
+struct LastHandle(mpsc::UnboundedSender<Cmd>);
+
+impl Drop for LastHandle {
+    fn drop(&mut self) {
+        let (reply, _) = oneshot::channel();
+        let _ = self.0.send(Cmd::Shutdown { reply });
+    }
 }
 
 impl Handle {
@@ -177,6 +190,12 @@ impl Handle {
     /// Cancela el turno en curso; el agente queda en reposo.
     pub async fn cancel(&self, id: AgentId) -> Result<(), OrchError> {
         self.call(|reply| Cmd::Cancel { id, reply }).await
+    }
+    /// Como [`cancel`](Self::cancel), sin esperar la respuesta: la orden entra
+    /// ya en la cola del supervisor, en orden con las siguientes.
+    pub fn cancel_now(&self, id: AgentId) {
+        let (reply, _) = oneshot::channel();
+        let _ = self.tx.send(Cmd::Cancel { id, reply });
     }
     /// Termina al agente y su árbol de procesos.
     pub async fn stop(&self, id: AgentId) -> Result<(), OrchError> {
@@ -268,6 +287,12 @@ struct Agent {
     /// de esas rutas, más reciente que la instantánea. Ruta relativa →
     /// (generación, contenido).
     rebase: HashMap<String, (u64, Prev)>,
+    /// Rutas cuyo choque ya se avisó en este turno.
+    conflicts: std::collections::HashSet<std::path::PathBuf>,
+    /// El presupuesto se agotó en este turno: ya se avisó y se canceló.
+    exceeded: bool,
+    /// Cómo terminó el último turno.
+    last_end: Option<TurnEnd>,
 }
 
 /// Cómo se entera el supervisor de que un agente toca un archivo.
@@ -399,6 +424,7 @@ impl Supervisor {
         let handle = Handle {
             tx: tx.clone(),
             updates: updates.clone(),
+            _last: Arc::new(LastHandle(tx.clone())),
         };
         let state = State {
             config: config.clone(),
@@ -464,7 +490,8 @@ impl State {
                 other => self.handle(other),
             }
         }
-        // Todas las asas se soltaron: no dejar procesos.
+        // No se llega aquí mientras el estado guarde su emisor; el cierre
+        // normal es `Cmd::Shutdown`, que la última asa envía al soltarse.
         self.shutdown_all().await;
     }
 
@@ -569,6 +596,7 @@ impl State {
             usage,
             budget: a.spec.budget,
             note: a.note.clone(),
+            last_end: a.last_end.clone(),
         }
     }
 
@@ -604,6 +632,9 @@ impl State {
             snap_warned: false,
             launch_seq: 0,
             rebase: HashMap::new(),
+            conflicts: Default::default(),
+            exceeded: false,
+            last_end: None,
         };
         self.agents.insert(id, agent);
         self.emit(Update::State {
@@ -739,6 +770,8 @@ impl State {
         a.prompted = false;
         a.cancel_pending = false;
         a.rebase.clear();
+        a.conflicts.clear();
+        a.exceeded = false;
         let seq = a.seq;
         let left = a.usage.time_left(&a.spec.budget);
         self.set_state(id, AgentState::Running);
@@ -899,6 +932,11 @@ impl State {
         let Some(a) = self.agents.get_mut(&id) else {
             return;
         };
+        // Una vez por turno: los eventos que siguen llegando no repiten el
+        // aviso ni la cancelación.
+        if std::mem::replace(&mut a.exceeded, true) {
+            return;
+        }
         a.note = Some(format!("presupuesto agotado: {e}"));
         let text = format!(
             "{} agotó su presupuesto de {e}; turno cancelado",
@@ -1051,7 +1089,14 @@ impl State {
                 c.path.display(),
                 c.owner
             );
-            self.notice(id, NoticeKind::Conflict, text.clone());
+            // Un aviso por ruta y turno: los eventos ya en camino lo repetirían.
+            if self
+                .agents
+                .get_mut(&id)
+                .is_some_and(|a| a.conflicts.insert(key.clone()))
+            {
+                self.notice(id, NoticeKind::Conflict, text.clone());
+            }
             let _ = self.pause(id, Some(&text));
             return Err(text);
         }
@@ -1132,7 +1177,32 @@ impl State {
         ) {
             return Err("el agente tiene un turno en curso: páralo o espera a que termine".into());
         }
+        if self
+            .agents
+            .get(&id)
+            .is_some_and(|a| a.stopping && a.prompted)
+        {
+            // Parado, pero su proceso aún puede escribir y el turno no se selló.
+            return Err("el agente aún está terminando su turno: espera un momento".into());
+        }
         let (name, store, turn) = self.turn_of(id, turn)?;
+        // Otro agente con turno en curso trabaja sobre esos archivos: no se
+        // pisan, ni con `--force`.
+        let busy: Vec<String> = store
+            .list(&name, turn)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter_map(|e| {
+                let owner = self.owners.owner_of(std::path::Path::new(&e.path))?;
+                (owner != name).then(|| format!("{} (de {owner})", e.path))
+            })
+            .collect();
+        if !busy.is_empty() {
+            return Err(format!(
+                "otro agente tiene un turno en curso sobre {}: espera a que termine o páralo",
+                busy.join(", ")
+            ));
+        }
         let r = if force {
             store.revert_force(&name, turn)
         } else {
@@ -1185,9 +1255,12 @@ impl State {
         let Some(a) = self.agents.get_mut(&id) else {
             return;
         };
-        if a.seq != seq {
+        // Una sola vez por turno: `stop` puede enviar un segundo final.
+        if a.seq != seq || !a.prompted {
             return;
         }
+        a.prompted = false;
+        a.last_end = Some(end.clone());
         if let Some(since) = a.running_since.take() {
             a.usage.active += since.elapsed();
         }
@@ -1326,7 +1399,10 @@ impl State {
         }
         // Con un turno en vuelo, el proceso escribe hasta morir: la propiedad
         // se suelta en `turn_done`, junto al sellado, cuando ya no puede.
-        let in_turn = a.prompted && matches!(a.state, AgentState::Running | AgentState::Paused);
+        let in_turn = a.prompted
+            && a.driver.is_some()
+            && matches!(a.state, AgentState::Running | AgentState::Paused);
+        let seq = a.seq;
         a.stopping = true;
         a.pending.clear();
         a.slot = false;
@@ -1343,8 +1419,21 @@ impl State {
         }
         self.set_state(id, AgentState::Stopped);
         if let Some(d) = driver {
-            // Un agente pausado no atiende SIGTERM hasta SIGCONT: lo cubre el driver.
-            tokio::spawn(async move { d.shutdown().await });
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                // Un agente pausado no atiende SIGTERM hasta SIGCONT: lo cubre el driver.
+                d.shutdown().await;
+                if in_turn {
+                    // Muerto el proceso, el turno ya no escribe. Si el driver no
+                    // lo cerró (un descendiente fuera del grupo retiene su
+                    // salida), se cierra aquí; `turn_done` ignora un segundo final.
+                    let _ = tx.send(Cmd::TurnDone {
+                        id,
+                        seq,
+                        end: TurnEnd::Cancelled,
+                    });
+                }
+            });
         }
         self.pump();
         Ok(())

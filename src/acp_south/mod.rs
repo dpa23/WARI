@@ -332,11 +332,16 @@ async fn run_session(
                                         }
                                         Err(e) => TurnEnd::Failed(e.to_string()),
                                     },
-                                    Some(o) = orders.recv() => {
-                                        if let Order::Cancel = o {
+                                    o = orders.recv() => match o {
+                                        Some(Order::Cancel) => {
                                             let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
                                         }
-                                    }
+                                        // El supervisor no manda otro prompt a mitad de turno.
+                                        Some(Order::Prompt { .. }) => {}
+                                        // Se soltó el driver (tras `shutdown`): aunque un
+                                        // descendiente retenga la salida, el turno acabó.
+                                        None => break TurnEnd::Cancelled,
+                                    },
                                 }
                             };
                             *slot.lock().expect("slot") = None;

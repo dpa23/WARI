@@ -1,7 +1,7 @@
 # Progreso
 
 ## Fase actual: orquestador ACP en Rust (rama `rust-acp`)
-**R0–R7 del plan (`docs/PLAN-RUST.md`) terminadas**, con `scripts/check.sh` en verde y sin huérfanos. Pruebas: 87 de librería, 4 del guardián, 20 del supervisor, 9 de la cara sur con un agente de eco y 18 de extremo a extremo con `wari acp`.
+**R0–R7 del plan (`docs/PLAN-RUST.md`) terminadas**, con `scripts/check.sh` en verde y sin huérfanos (`scripts/orphans.sh` sobre el grupo de un opencode real tras editar y revertir: "sin procesos"). Pruebas: 95 de librería, 4 del guardián, 29 del supervisor, 9 de la cara sur con un agente de eco y 20 de extremo a extremo con `wari acp`.
 
 Pendiente del autor: probarlo en Zed (ya registrado), el push y con él la primera ejecución de la CI.
 
@@ -33,11 +33,11 @@ Pendiente del autor: probarlo en Zed (ya registrado), el push y con él la prime
 - Probado de punta a punta con **opencode 2.0.18** y **agy 1.5.27** reales, en un repositorio git: editar, `diff` y `revert` restauran el archivo. Tráfico saneado en `testdata/acp/`.
 
 ### R7 — Pipelines
-- `/wari pipeline` con pasos `manual`/`semi`/`auto`, `require` y gates en Zed (seguir, revertir, parar), cancelables.
+- `/wari pipeline` con pasos `manual`/`semi`/`auto`, `require` y gates en Zed (seguir, revertir, parar), cancelables. Probado con tres pasos: revertir o parar en el segundo gate deja el primer paso y no corre el tercero.
 - **Worktrees por agente: no implementados.** El plan los listaba en R7 pero no en su aceptación. El aislamiento entre agentes concurrentes lo dan la propiedad de archivos y los checkpoints.
 
 ### Revisiones
-- Cuatro rondas de agy (Gemini 4 Neon, modo plan, en herdr), cada hallazgo verificado antes de aplicarlo. Detalle en `docs/decisions.md`.
+- Seis rondas de agy (Gemini 4 Neon, modo plan, en herdr) y `/code-review` (high) sobre la rama, cada hallazgo verificado antes de aplicarlo y con una prueba que falla sin el arreglo. Detalle en `docs/decisions.md`.
 
 ### Límites conocidos (ver `docs/decisions.md`)
 - Un descendiente con `setsid` escapa del grupo.

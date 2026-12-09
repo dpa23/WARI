@@ -118,6 +118,8 @@ pub struct Snapshot {
     pub usage: Usage,
     pub budget: Budget,
     pub note: Option<String>,
+    /// Cómo terminó su último turno (`None` si aún no terminó ninguno).
+    pub last_end: Option<TurnEnd>,
 }
 
 /// Novedades que el supervisor emite por `broadcast`.

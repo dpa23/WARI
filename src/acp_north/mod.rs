@@ -26,7 +26,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::acp_south::{PermissionPolicy, SouthLauncher};
 use crate::config::{Config, Permissions};
 use crate::orch::{
-    AgentId, AgentSpec, AgentState, BoxFuture, Handle, LoopLimits, OrchError, Supervisor,
+    AgentId, AgentSpec, AgentState, BoxFuture, Handle, LoopLimits, OrchError, Snapshot, Supervisor,
     SupervisorConfig, TurnEnd, TurnEvent, Update,
 };
 
@@ -213,7 +213,9 @@ impl North {
                         }
                     };
                     if let Some(id) = active {
-                        let _ = n_cancel.handle.cancel(id).await;
+                        // Sin esperar: el bucle de despacho no se detiene si el
+                        // supervisor está ocupado, y el orden se conserva.
+                        n_cancel.handle.cancel_now(id);
                     }
                     Ok(())
                 },
@@ -488,6 +490,8 @@ impl North {
     /// Reserva un nombre de agente libre (`opencode.1`, `opencode.1-2`, …) y
     /// envía a la sesión `key` los permisos que pida.
     fn reserve(&self, key: &str, base: &str) -> String {
+        let base = agent_name(base);
+        let base = base.as_str();
         let mut st = self.state.lock().expect("estado");
         let mut name = base.to_string();
         let mut k = 2;
@@ -580,7 +584,8 @@ impl North {
                         // Se perdieron eventos; si entre ellos estaba el final del
                         // turno, no volverá a llegar.
                         send_text(cx, sid, format!("\n\n_(se perdieron {n} eventos)_\n\n"));
-                        match self.state_of(id).await {
+                        let snap = self.snapshot_of(id).await;
+                        match snap.as_ref().map(|s| s.state) {
                             // Entre lo perdido pudo estar la pausa: hay que preguntar igual.
                             Some(AgentState::Paused) => {
                                 saw_running = true;
@@ -592,11 +597,27 @@ impl North {
                                 }
                                 continue;
                             }
+                            // Entre lo perdido pudo estar la reanudación: la pregunta sobra.
                             Some(AgentState::Running) => {
                                 saw_running = true;
+                                ask_at = None;
+                                settle_dialog(cx, sid, &mut dialog, ToolCallStatus::Completed);
+                                if std::mem::take(&mut paused) {
+                                    send_text(cx, sid, "\n\n_▶ reanudado_\n\n".into());
+                                }
                                 continue;
                             }
                             Some(AgentState::Queued) => continue,
+                            Some(AgentState::Stopped) => break out(StopReason::Cancelled, false, text),
+                            // El turno que se seguía terminó entre lo perdido: su
+                            // final dice cómo.
+                            Some(AgentState::Idle) if saw_running => {
+                                break match snap.and_then(|s| s.last_end) {
+                                    Some(TurnEnd::Completed) => out(StopReason::EndTurn, true, text),
+                                    Some(TurnEnd::Cancelled) => out(StopReason::Cancelled, false, text),
+                                    _ => out(StopReason::EndTurn, false, text),
+                                };
+                            }
                             _ => break out(StopReason::EndTurn, false, text),
                         }
                     }
@@ -698,13 +719,16 @@ impl North {
     }
 
     async fn state_of(&self, id: AgentId) -> Option<AgentState> {
+        self.snapshot_of(id).await.map(|s| s.state)
+    }
+
+    async fn snapshot_of(&self, id: AgentId) -> Option<Snapshot> {
         self.handle
             .status()
             .await
             .ok()?
             .into_iter()
             .find(|s| s.id == id)
-            .map(|s| s.state)
     }
 }
 
@@ -892,6 +916,22 @@ async fn forward_permission(
     }
 }
 
+/// Nombre de agente válido para propiedad y checkpoints: ASCII
+/// `[A-Za-z0-9._-]` (lo demás pasa a `_`) y como mucho 80 bytes, con sitio
+/// para un sufijo de desempate.
+fn agent_name(base: &str) -> String {
+    base.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect()
+}
+
 /// ¿Está `path` dentro de `root` (o es `root`)? Compara rutas canónicas si
 /// existen.
 fn inside(path: &std::path::Path, root: &std::path::Path) -> bool {
@@ -931,5 +971,18 @@ pub async fn run_stdio() -> agent_client_protocol::Result<()> {
     {
         let _ = handle;
         serve.await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent_name;
+
+    #[test]
+    fn los_nombres_de_agente_valen_para_los_checkpoints() {
+        assert_eq!(agent_name("revisor-código.1"), "revisor-c_digo.1");
+        assert_eq!(agent_name("mi/agente.2"), "mi_agente.2");
+        let largo = agent_name(&format!("{}.1", "x".repeat(200)));
+        assert_eq!(largo.len(), 80);
     }
 }

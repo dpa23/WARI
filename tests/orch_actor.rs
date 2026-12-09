@@ -20,6 +20,9 @@ struct Fake {
     /// Canal de eventos del turno en curso, para inyectar eventos tardíos.
     events: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
     slow_shutdown: Option<Arc<Notify>>,
+    /// Al morir no cierra el turno (un descendiente fuera del grupo retiene
+    /// la salida del agente).
+    deaf: bool,
 }
 
 impl Driver for Fake {
@@ -67,7 +70,9 @@ impl Driver for Fake {
             if let Some(n) = &self.slow_shutdown {
                 n.notified().await;
             }
-            self.cancelled.notify_one();
+            if !self.deaf {
+                self.cancelled.notify_one();
+            }
         })
     }
 }
@@ -95,6 +100,8 @@ struct FakeLauncher {
     /// Si está, `shutdown` espera un `notify_one` antes de cortar el turno
     /// (un proceso que tarda en morir).
     slow_shutdown: Option<Arc<Notify>>,
+    /// Los agentes lanzados mientras esté activo no cierran su turno al morir.
+    deaf: AtomicBool,
 }
 
 /// Cuenta un lanzamiento soltado a medias.
@@ -128,6 +135,7 @@ impl Launcher for FakeLauncher {
             pending_cancel: AtomicBool::new(false),
             events: p.events,
             slow_shutdown: self.slow_shutdown.clone(),
+            deaf: self.deaf.load(Ordering::SeqCst),
         };
         let (hold, dropped) = (self.hold.clone(), self.dropped.clone());
         if let Some(e) = self.fail.clone() {
@@ -191,6 +199,7 @@ fn sup_slow(
         fail: None,
         gates: Mutex::default(),
         slow_shutdown,
+        deaf: AtomicBool::new(false),
     });
     let h = Supervisor::spawn(
         SupervisorConfig {
@@ -542,6 +551,7 @@ async fn el_aviso_llega_antes_del_estado_final() {
         fail: Some("no hay binario".into()),
         gates: Mutex::default(),
         slow_shutdown: None,
+        deaf: AtomicBool::new(false),
     });
     let h = Supervisor::spawn(
         SupervisorConfig {
@@ -799,17 +809,7 @@ async fn parar_en_pleno_turno_no_suelta_los_archivos_hasta_que_muere() {
     // Al morir, su turno se sella y b, reanudado, puede seguir.
     let mut updates = h.subscribe();
     slow.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(Update::TurnEnded { id, .. }) = updates.recv().await
-                && id == a
-            {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("el turno de a no terminó");
+    turn_ended(&mut updates, a).await;
     h.resume(b).await.unwrap();
     let g = gb.write(&f, b"de b").await.unwrap();
     std::fs::write(&f, "de b").unwrap();
@@ -935,6 +935,171 @@ async fn una_fifo_en_el_proyecto_no_congela_al_supervisor() {
     assert!(s.expect("el supervisor se colgó").is_ok());
     l.probes.lock().unwrap()[0].release.notify_one();
     until(&h, a, AgentState::Idle).await;
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Espera el final del turno de `id` (como mucho 5 s).
+async fn turn_ended(updates: &mut tokio::sync::broadcast::Receiver<Update>, id: AgentId) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(Update::TurnEnded { id: i, .. }) = updates.recv().await
+                && i == id
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("el turno no terminó");
+}
+
+/// Avisos de tipo `kind` que quedan en `updates`.
+fn notices(updates: &mut tokio::sync::broadcast::Receiver<Update>, kind: NoticeKind) -> usize {
+    let mut n = 0;
+    while let Ok(u) = updates.try_recv() {
+        if matches!(u, Update::Notice { kind: k, .. } if k == kind) {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[tokio::test]
+async fn soltar_la_ultima_asa_cierra_y_mata_a_los_agentes() {
+    let (h, l) = sup(vec![], 1);
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    let otra = h.clone();
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Queda una copia: nada se cierra.
+    assert!(!l.probes.lock().unwrap()[0].shut.load(Ordering::SeqCst));
+    drop(otra);
+    let mut shut = false;
+    for _ in 0..200 {
+        if l.probes.lock().unwrap()[0].shut.load(Ordering::SeqCst) {
+            shut = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(shut, "el supervisor no cerró al soltar la última asa");
+}
+
+#[tokio::test]
+async fn revertir_espera_a_que_el_agente_parado_cierre_su_turno() {
+    let dir = tmp("revert-parado");
+    let f = dir.join("a.txt");
+    std::fs::write(&f, "v0").unwrap();
+    let slow = Arc::new(Notify::new());
+    let (h, _l, a, _b, ga, _gb) = two_running_with(&dir, Some(slow.clone())).await;
+    let g = ga.write(&f, b"de a").await.unwrap();
+    std::fs::write(&f, "de a").unwrap();
+    ga.written(&g);
+    let mut updates = h.subscribe();
+    h.stop(a).await.unwrap();
+    // Su proceso aún puede escribir y el turno no se selló.
+    let e = h.revert(a, None, false).await.unwrap_err();
+    assert!(e.contains("terminando"), "{e}");
+    slow.notify_one();
+    turn_ended(&mut updates, a).await;
+    h.revert(a, None, false).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "v0");
+    // La señal lenta es de todos los agentes del lanzador: b también la espera.
+    slow.notify_one();
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn un_turno_que_el_driver_no_cierra_no_retiene_los_archivos() {
+    let dir = tmp("sordo");
+    let f = dir.join("a.txt");
+    std::fs::write(&f, "v0").unwrap();
+    let (h, l) = sup_full(vec![], 2, None, Some(dir.clone()));
+    l.deaf.store(true, Ordering::SeqCst);
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    prompted(&l, 0, 1).await;
+    l.deaf.store(false, Ordering::SeqCst);
+    let b = h.submit(spec("b"), "x").await.unwrap();
+    prompted(&l, 1, 1).await;
+    let (ga, gb) = {
+        let g = l.gates.lock().unwrap();
+        (g[0].clone(), g[1].clone())
+    };
+    let g = ga.write(&f, b"de a").await.unwrap();
+    std::fs::write(&f, "de a").unwrap();
+    ga.written(&g);
+    let mut updates = h.subscribe();
+    h.stop(a).await.unwrap();
+    // Muerto el proceso, el turno se da por acabado aunque el driver no lo cierre.
+    turn_ended(&mut updates, a).await;
+    gb.write(&f, b"de b").await.unwrap();
+    assert_eq!(state_of(&h, b).await, AgentState::Running, "sin choque");
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn revertir_no_pisa_archivos_de_otro_turno_en_curso() {
+    let dir = tmp("revert-ajeno");
+    let f = dir.join("a.txt");
+    std::fs::write(&f, "v0").unwrap();
+    let (h, l, a, b, ga, gb) = two_running(&dir).await;
+    let g = ga.write(&f, b"de a").await.unwrap();
+    std::fs::write(&f, "de a").unwrap();
+    ga.written(&g);
+    l.probes.lock().unwrap()[0].release.notify_one();
+    until(&h, a, AgentState::Idle).await;
+    // b, en pleno turno, toma a.txt: revertir a no lo pisa, ni con --force.
+    let g = gb.write(&f, b"de b").await.unwrap();
+    std::fs::write(&f, "de b").unwrap();
+    gb.written(&g);
+    let e = h.revert(a, None, true).await.unwrap_err();
+    assert!(e.contains("a.txt (de b)"), "{e}");
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "de b");
+    // Terminado b, sí.
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, b, AgentState::Idle).await;
+    h.revert(a, None, true).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "v0");
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn el_presupuesto_agotado_avisa_una_vez() {
+    let (h, _l) = sup(
+        vec![
+            TurnEvent::Tokens(500),
+            TurnEvent::Tokens(500),
+            TurnEvent::Tokens(500),
+        ],
+        2,
+    );
+    let mut updates = h.subscribe();
+    let mut s = spec("a");
+    s.budget.max_tokens = Some(100);
+    let a = h.submit(s, "x").await.unwrap();
+    until(&h, a, AgentState::Idle).await;
+    assert_eq!(notices(&mut updates, NoticeKind::Budget), 1);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn un_choque_avisa_una_vez_por_archivo_y_turno() {
+    let dir = tmp("choque-uno");
+    let f = dir.join("a.txt");
+    std::fs::write(&f, "v0").unwrap();
+    let (h, _l, _a, b, ga, gb) = two_running(&dir).await;
+    let mut updates = h.subscribe();
+    let g = ga.write(&f, b"de a").await.unwrap();
+    ga.written(&g);
+    assert!(gb.write(&f, b"de b").await.is_err());
+    until(&h, b, AgentState::Paused).await;
+    assert!(gb.write(&f, b"de b").await.is_err());
+    assert_eq!(notices(&mut updates, NoticeKind::Conflict), 1);
     h.shutdown().await;
     std::fs::remove_dir_all(dir).ok();
 }

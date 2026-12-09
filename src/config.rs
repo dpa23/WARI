@@ -84,6 +84,8 @@ pub enum ConfigError {
     Read(String, std::io::Error),
     #[error("{0}: {1}")]
     Parse(String, serde_json::Error),
+    #[error("{0}: {1}")]
+    Invalid(String, &'static str),
 }
 
 impl Config {
@@ -91,8 +93,18 @@ impl Config {
     pub fn load(root: &Path) -> Result<Self, ConfigError> {
         let path = root.join(".wari").join("config.json");
         match std::fs::read_to_string(&path) {
-            Ok(s) => serde_json::from_str(&s)
-                .map_err(|e| ConfigError::Parse(path.display().to_string(), e)),
+            Ok(s) => {
+                let c: Self = serde_json::from_str(&s)
+                    .map_err(|e| ConfigError::Parse(path.display().to_string(), e))?;
+                if c.max_active == 0 {
+                    // Ningún turno empezaría nunca.
+                    return Err(ConfigError::Invalid(
+                        path.display().to_string(),
+                        "max_active debe ser al menos 1",
+                    ));
+                }
+                Ok(c)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(ConfigError::Read(path.display().to_string(), e)),
         }
@@ -139,6 +151,16 @@ mod tests {
         let r = c.registry();
         assert_eq!(r.get("mio").unwrap().args, ["--acp"]);
         assert!(r.get("opencode").is_some());
+    }
+
+    #[test]
+    fn sin_cupo_no_arranca() {
+        let d = std::env::temp_dir().join(format!("wari-cfg3-{}", std::process::id()));
+        std::fs::create_dir_all(d.join(".wari")).unwrap();
+        std::fs::write(d.join(".wari/config.json"), r#"{"max_active":0}"#).unwrap();
+        let e = Config::load(&d).unwrap_err().to_string();
+        assert!(e.contains("max_active"), "{e}");
+        std::fs::remove_dir_all(d).ok();
     }
 
     #[test]

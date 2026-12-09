@@ -57,11 +57,27 @@ pub struct Step {
 }
 
 impl Step {
-    /// Prompt con `{{prev}}` y `{{input}}` sustituidos.
+    /// Prompt con `{{prev}}` y `{{input}}` sustituidos, en una sola pasada:
+    /// lo que traen `prev` e `input` no se vuelve a sustituir.
     pub fn render(&self, prev: &str, input: &str) -> String {
-        self.prompt
-            .replace("{{prev}}", prev)
-            .replace("{{input}}", input)
+        let mut out = String::with_capacity(self.prompt.len() + prev.len() + input.len());
+        let mut rest = self.prompt.as_str();
+        while let Some(i) = rest.find("{{") {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            if let Some(t) = tail.strip_prefix("{{prev}}") {
+                out.push_str(prev);
+                rest = t;
+            } else if let Some(t) = tail.strip_prefix("{{input}}") {
+                out.push_str(input);
+                rest = t;
+            } else {
+                out.push_str("{{");
+                rest = &tail[2..];
+            }
+        }
+        out.push_str(rest);
+        out
     }
 
     /// ¿El resultado del paso cumple su condición?
@@ -153,6 +169,22 @@ impl Pipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lo_sustituido_no_se_vuelve_a_sustituir() {
+        let s = Step {
+            name: "s".into(),
+            agent: "a".into(),
+            prompt: "{{ {{prev}} | {{input}} {{x}}".into(),
+            mode: Mode::default(),
+            budget: None,
+            require: None,
+        };
+        assert_eq!(
+            s.render("dice {{input}}", "ENTRADA"),
+            "{{ dice {{input}} | ENTRADA {{x}}"
+        );
+    }
 
     const OK: &str = r#"{"name":"f","steps":[
         {"name":"plan","agent":"agy","prompt":"Planea {{input}}","mode":"semi"},

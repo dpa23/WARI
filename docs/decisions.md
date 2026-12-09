@@ -229,6 +229,7 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
   - **agy 1.5.27** nunca llama a `fs/*`: lee y escribe por su cuenta, e informa la ruta en las `locations` de su `tool_call` (`kind: edit`).
   - Ninguno de los dos pidió permiso por ACP para editar con la configuración del autor.
   - De ahí las instantáneas git (abajo): sin ellas, la copia "previa" de opencode era ya la editada, y la de agy no existía.
+- **Dependencias fuera de la lista del plan.** `tokio-util` (feature `compat`) adapta la entrada y salida de tokio a los traits de `futures-io` que pide el transporte del SDK. `futures` (`join_all` al cerrar) y `hex` ya estaban en el árbol, por el SDK y por `serde_with`: como directas no añaden crates.
 
 ## 2026-12-09 · Procesos (`proc`)
 - **Grupo propio por hijo.** Cada hijo es líder de su propio grupo. `pause`/`resume` envían SIGSTOP/SIGCONT al grupo. El cierre es SIGTERM+SIGCONT, 2 s de gracia y SIGKILL.
@@ -241,9 +242,15 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
 
 ## 2026-12-09 · Supervisor (`orch`)
 - **Actor.** Una sola tarea es dueña del estado; se le habla por `mpsc` + `oneshot` y emite `broadcast` (capacidad 4096). No conoce ACP ni procesos: usa `Driver` y `Launcher`.
+  - Soltar la última `Handle` cierra el supervisor como `shutdown()`: mata a los agentes. Las puertas de escritura no cuentan, porque viven dentro de los drivers que posee el propio supervisor.
 - **`Driver::prompt` envía al llamarlo**, no al primer `poll`. Así una cancelación posterior, incluida la que llega mientras se toma la instantánea, llega siempre detrás del turno al que apunta.
 - **Lanzamiento.** El arranque más el handshake tienen un tope de 90 s. Cancelar durante el lanzamiento lo aborta (el proceso muere con el futuro) y suelta el cupo en el acto. Un número de lanzamiento descarta los resultados viejos.
+- **Parar.** Parar a un agente con un turno en vuelo no suelta sus archivos en el acto: el proceso puede escribir hasta morir. Se sueltan al terminar ese turno, junto con el sellado.
+  - Muerto el proceso, el supervisor da el turno por terminado aunque el driver no lo cierre (un descendiente fuera del grupo puede retener la salida del agente). `turn_done` ignora un segundo final del mismo turno.
+  - Revertir a ese agente espera a que el turno se cierre.
 - **Presupuestos y bucles.** Hay presupuestos de turnos, tokens y tiempo activo. Los bucles se detectan como la misma herramienta con los mismos argumentos N veces, o N turnos sin cambiar archivos. Ambos casos avisan y pausan al agente.
+  - Un presupuesto agotado avisa y cancela una vez por turno, y un choque avisa una vez por archivo y turno: los eventos que siguen llegando no lo repiten.
+  - `max_active` debe ser al menos 1: con 0 ningún turno empezaría, y la configuración se rechaza.
 - **Tokens por turno.** Se suma el crecimiento de `usage_update.used` (el tamaño del contexto) durante el turno. Al terminar se añade lo que falte hasta `PromptResponse.usage.totalTokens`, tomado como total del turno.
   - El esquema es ambiguo: el campo dice "de este turno" y los totales, "de la sesión".
   - Con esta regla nunca se cuenta de menos: si el agente diera el acumulado de la sesión, el presupuesto se agotaría antes, no después.
@@ -255,14 +262,18 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
   - Al terminar el turno se sella lo que quedó en cada archivo, para que `revert` detecte los cambios de terceros (`--force` los ignora).
 - **Instantánea por turno.** Al empezar cada turno se toma una instantánea git del árbol de trabajo (`git add -A` + `write-tree`).
   - Usa un índice temporal propio (`.wari/git-index-<pid>-<n>`), sembrado con una copia del del usuario y borrado junto con su cerrojo: el índice, las ramas y el stash del usuario no cambian, y dos WARI sobre el mismo repositorio no se pisan.
-  - Si la semilla falla (por ejemplo, conflictos sin resolver fuera del proyecto), se repite desde un índice vacío.
-  - git corre en su propio grupo de procesos: al vencer el tope se matan también sus filtros. Los topes son 60 s para tomar y 10 s para leer, porque la lectura corre dentro del actor.
+  - Si la semilla falla (por ejemplo, conflictos sin resolver fuera del proyecto), se repite desde un índice vacío; tras un tope vencido, no.
+  - git corre en su propio grupo de procesos: al vencer el tope se matan también sus filtros. Los topes son 60 s para tomar y 10 s para leer, porque la lectura corre dentro del actor. Valen también para sus salidas: si un nieto las mantiene abiertas cuando git ya salió, se da por vencido (sin señalar a un grupo cuyo líder ya se recolectó).
   - Se usa la CLI de git, sin `git2` ni `gix`, por la regla de dependencias mínimas. `.wari/.gitignore` oculta los checkpoints y los índices.
   - Fuera de git, o con `"snapshots": false`, se usa el disco.
 - **Contenido previo.**
   - Por `fs/write_text_file` es el disco, salvo que el disco ya tenga el contenido pedido (el agente escribió por su cuenta).
   - En ese caso, y para lo que se informa en herramientas, es lo que otro agente dejó al terminar su turno durante este o, si no, la instantánea del inicio del turno.
   - Revertir a un agente no borra lo que otro escribió mientras tanto. Un revert también actualiza el contenido previo de los demás.
+  - Revertir no toca archivos que otro agente tiene reclamados en un turno en curso, ni con `--force` (que solo omite la comprobación de cambios de terceros).
+  - Lo anotado de otros agentes lleva una generación. La instantánea marca la suya justo antes de que git lea el disco; lo anotado antes ya está en ella, que es más reciente, y se descarta.
+- **Lecturas sin bloquear.** El supervisor abre los archivos del proyecto sin seguir enlaces y con `O_NONBLOCK`, y comprueba el tipo sobre lo abierto: una FIFO no lo congela y no cabe cambiar el archivo entre la comprobación y la lectura. Para saber si el agente ya escribió lo pedido se lee como mucho ese tamaño más uno.
+- **Rutas bajo un archivo.** Guardar o escribir bajo un archivo se rechaza. Sellar, comparar y revertir tratan esa ruta como ausente; revertir falla sin tocar nada si restaurar pidiera una carpeta donde ahora hay un archivo.
 - **Límites conocidos:**
   - Lo que un agente cambia por shell sin informarlo no entra en el checkpoint ni se revierte.
   - Los archivos ignorados por git usan el disco.
@@ -273,19 +284,26 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
 - **Comandos.** `/wari status|agents|pause|resume|stop|diff|revert|pipeline` y `@agente texto`; sin `@`, el texto va al último agente.
   - Los nombres de agente son `perfil.N` (N es la sesión de Zed) y únicos.
   - Los ids de las llamadas a herramientas se reescriben (`a<id>-<orig>`) para que dos agentes no choquen en el chat.
+  - Los nombres se sanean para propiedad y checkpoints: ASCII `[A-Za-z0-9._-]`, el resto pasa a `_`, y como mucho 80 bytes. Un perfil como `revisor-código` vale.
+  - `session/cancel` deja la cancelación en la cola del supervisor sin esperar respuesta: el bucle de despacho no se detiene si el supervisor está ocupado (por ejemplo, leyendo una instantánea).
 - **Permisos de los hijos.** `forward` (se preguntan en Zed, reescribiendo sesión e id), `allow` o `deny`, en `.wari/config.json`.
 - **Pausas.** Una pausa de 400 ms o más se pregunta en Zed como permiso (`reanudar`/`cancelar`): Zed no tiene interfaz para un agente pausado y el turno quedaría mudo.
   - Si no hay respuesta (cancelada o con error), se cancela el turno.
-  - Si se perdieron eventos, se pregunta igual.
+  - Si se perdieron eventos, se mira el estado: pausado, se pregunta igual; corriendo, se cierra el diálogo pendiente; terminado, el final del último turno (`Snapshot.last_end`) dice si fue bien.
 - **Pipelines** (`.wari/pipeline.json` o `.wari/pipelines/<nombre>.json`).
   - Los gates son `session/request_permission` con tres opciones: seguir, revertir y parar.
+  - `{{prev}}` e `{{input}}` se sustituyen en una sola pasada: lo que trae el paso anterior no se vuelve a sustituir.
   - `session/cancel` despierta un gate pendiente.
 - **Registro en Zed.** `agent_servers` con `"type": "custom"`, ruta absoluta del binario y `"args": ["acp"]`. Un proceso supervisa una sola carpeta: la de su lanzamiento, que Zed hace en la raíz del proyecto. Si `session/new` trae otro `cwd` (por ejemplo, otra raíz de una ventana con varias), se avisa en el primer mensaje de esa sesión, en vez de abrir un supervisor por carpeta. El binario de Rust se instala en `~/.cargo/bin/wari` y el `wari` en Go de `~/.local/bin` sigue siendo el primero en el PATH.
 
 ## 2026-12-09 · Revisiones cruzadas y CI
-- Cuatro revisiones de agy (Gemini 4 Neon, modo plan, en herdr). Cada hallazgo se verificó en el código antes de aplicarlo.
+- Cinco revisiones de agy (Gemini 4 Neon, modo plan, en herdr). Cada hallazgo se verificó en el código antes de aplicarlo.
   - **Tercera ronda:** ruta degradada de `proc`, cancelación en gates y durante el lanzamiento, tokens por turno, carpetas nuevas en `fs/write_text_file`.
   - **Cuarta ronda:** contenido previo con escrituras concurrentes, índice git propio y huérfano, rutas bajo archivos y carpetas, enlaces al escribir, diálogo de pausa sin respuesta, git dentro del actor.
+  - **Quinta ronda (6 hallazgos, todos aplicados con pruebas que fallan sin el arreglo):** FIFO y archivos enormes en la puerta, parar en pleno turno, generación de lo anotado frente a la instantánea, rutas bajo archivos en sellado y revert, diálogo de pausa tras perder eventos, topes de git.
+  - **Sexta ronda (3, aplicados):** un turno que el driver no cierra al morir, la reanudación perdida entre eventos, revertir a un agente que aún termina su turno.
+- **`/code-review` (high) sobre la rama:** 10 hallazgos, 9 aplicados con pruebas: la última asa cierra, revert espera el sellado y respeta la propiedad ajena, avisos únicos, nombres saneados, final del turno tras perder eventos, sustitución en una pasada, `max_active` 0 y dependencias documentadas.
+  - El restante, git dentro del actor, sigue como límite (arriba). Se le quitó la consecuencia más visible: la cancelación ya no lo espera.
   - Lo de macOS quedó como límite documentado (arriba).
 - **CI en GitHub Actions** sobre `main` y `rust-acp`:
   - Linux y macOS corren `scripts/check.sh`.
