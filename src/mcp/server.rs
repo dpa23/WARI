@@ -228,6 +228,14 @@ impl<T: Tools> Server<T> {
         }
     }
 
+    /// Retira los tokens de los `caller` que cumplen `f`.
+    pub fn revoke(&self, f: impl Fn(&T::Caller) -> bool) {
+        self.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, c| !f(c));
+    }
+
     fn generate_token(&self) -> String {
         let seq = self.token_seq.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()

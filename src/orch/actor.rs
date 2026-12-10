@@ -66,6 +66,11 @@ enum Cmd {
         text: String,
         reply: Reply<Delegation>,
     },
+    Park {
+        parent: AgentId,
+        child: AgentId,
+        reply: Reply<Delegation>,
+    },
     Undelegate {
         ticket: u64,
     },
@@ -168,11 +173,65 @@ impl Drop for LastHandle {
     }
 }
 
+/// Respuesta pendiente a `delegate` o `park`. Si quien la espera se suelta
+/// (su `ask` se canceló), el encargo que el supervisor ya creó se deshace:
+/// nadie más lo cerraría.
+struct DelegationReply {
+    rx: oneshot::Receiver<Result<Delegation, OrchError>>,
+    tx: mpsc::UnboundedSender<Cmd>,
+    /// Encargo con turno (`delegate`): ese turno se cancela.
+    turn: bool,
+    done: bool,
+}
+
+impl DelegationReply {
+    async fn recv(mut self) -> Result<Delegation, OrchError> {
+        let r = (&mut self.rx).await;
+        self.done = true;
+        r.map_err(|_| OrchError::Closed)?
+    }
+}
+
+impl Drop for DelegationReply {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        // Desde aquí el supervisor ya no puede responder (lo deshace él); lo
+        // que respondió antes se deshace aquí.
+        self.rx.close();
+        if let Ok(Ok(d)) = self.rx.try_recv() {
+            let _ = self.tx.send(Cmd::Undelegate { ticket: d.ticket });
+            if self.turn {
+                let (reply, _) = oneshot::channel();
+                let _ = self.tx.send(Cmd::Cancel { id: d.child, reply });
+            }
+        }
+    }
+}
+
 impl Handle {
     async fn call<T>(&self, mk: impl FnOnce(Reply<T>) -> Cmd) -> Result<T, OrchError> {
         let (reply, rx) = oneshot::channel();
         self.tx.send(mk(reply)).map_err(|_| OrchError::Closed)?;
         rx.await.map_err(|_| OrchError::Closed)?
+    }
+
+    async fn call_delegation(
+        &self,
+        turn: bool,
+        mk: impl FnOnce(Reply<Delegation>) -> Cmd,
+    ) -> Result<Delegation, OrchError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(mk(reply)).map_err(|_| OrchError::Closed)?;
+        DelegationReply {
+            rx,
+            tx: self.tx.clone(),
+            turn,
+            done: false,
+        }
+        .recv()
+        .await
     }
 
     /// Registra un agente y encola su primer turno.
@@ -209,10 +268,22 @@ impl Handle {
         text: impl Into<String>,
     ) -> Result<Delegation, OrchError> {
         let text = text.into();
-        self.call(|reply| Cmd::Delegate {
+        self.call_delegation(true, |reply| Cmd::Delegate {
             parent,
             child,
             text,
+            reply,
+        })
+        .await
+    }
+    /// `parent`, en pleno turno, espera a que `child`, ocupado, quede libre
+    /// para encargarle uno: mientras, cede su cupo (si no, `child` podría no
+    /// arrancar nunca) y su reloj no corre. Esperar a quien te espera es un
+    /// ciclo. Se cierra con [`undelegate`](Self::undelegate).
+    pub async fn park(&self, parent: AgentId, child: AgentId) -> Result<Delegation, OrchError> {
+        self.call_delegation(false, |reply| Cmd::Park {
+            parent,
+            child,
             reply,
         })
         .await
@@ -339,6 +410,9 @@ struct Agent {
     /// Archivos que tomó en este turno de quien espera su encargo, con su
     /// dueño: vuelven a él al terminar.
     borrowed: Vec<(std::path::PathBuf, String)>,
+    /// Lanzado con `start`: es la instancia de una sesión, y cancelar un
+    /// turno en cola no aborta su arranque.
+    keep: bool,
 }
 
 /// Cómo se entera el supervisor de que un agente toca un archivo.
@@ -366,6 +440,16 @@ pub struct Delegation {
     pub ticket: u64,
     pub parent: AgentId,
     pub child: AgentId,
+}
+
+/// Un encargo en curso: `parent` espera a `child`. Con `turn`, el turno
+/// encargado está en la cola de `child` o corriendo; sin él (`park`),
+/// `parent` espera a que `child`, ocupado, quede libre.
+#[derive(Debug, Clone, Copy)]
+struct Edge {
+    parent: AgentId,
+    child: AgentId,
+    turn: bool,
 }
 
 /// Permiso de escritura concedido por la puerta.
@@ -542,8 +626,8 @@ struct State {
     /// justo antes de que git lea el disco, para saber cuáles ya incluye.
     rebase_gen: Arc<std::sync::atomic::AtomicU64>,
     closing: bool,
-    /// Encargos en curso: ticket → (quien espera, encargado).
-    delegations: HashMap<u64, (AgentId, AgentId)>,
+    /// Encargos en curso, por ticket.
+    delegations: HashMap<u64, Edge>,
     next_ticket: u64,
 }
 
@@ -591,7 +675,25 @@ impl State {
 
     /// `id` espera la respuesta de algún encargo.
     fn waiting(&self, id: AgentId) -> bool {
-        self.delegations.values().any(|(p, _)| *p == id)
+        self.delegations.values().any(|e| e.parent == id)
+    }
+
+    /// `from` espera, directa o indirectamente, a `to`.
+    fn reaches(&self, from: AgentId, to: AgentId) -> bool {
+        let mut seen = vec![from];
+        let mut next = vec![from];
+        while let Some(x) = next.pop() {
+            for e in self.delegations.values().filter(|e| e.parent == x) {
+                if e.child == to {
+                    return true;
+                }
+                if !seen.contains(&e.child) {
+                    seen.push(e.child);
+                    next.push(e.child);
+                }
+            }
+        }
+        false
     }
 
     /// Quienes esperan a `id`: quien le encargó el turno, quien encargó el de
@@ -599,12 +701,17 @@ impl State {
     fn ancestors(&self, id: AgentId) -> Vec<AgentId> {
         let mut out = Vec::new();
         let mut cur = id;
-        while let Some((p, _)) = self.delegations.values().find(|(_, c)| *c == cur) {
-            if *p == id || out.contains(p) {
+        while let Some(p) = self
+            .delegations
+            .values()
+            .find(|e| e.turn && e.child == cur)
+            .map(|e| e.parent)
+        {
+            if p == id || out.contains(&p) {
                 break;
             }
-            out.push(*p);
-            cur = *p;
+            out.push(p);
+            cur = p;
         }
         out
     }
@@ -630,7 +737,21 @@ impl State {
                 text,
                 reply,
             } => {
-                let _ = reply.send(self.delegate(parent, child, text));
+                // Quien lo pidió ya no escucha (su `ask` se soltó): nadie
+                // cerraría el encargo.
+                if let Err(Ok(d)) = reply.send(self.delegate(parent, child, text)) {
+                    self.undelegate(d.ticket);
+                    let _ = self.cancel(d.child);
+                }
+            }
+            Cmd::Park {
+                parent,
+                child,
+                reply,
+            } => {
+                if let Err(Ok(d)) = reply.send(self.park(parent, child)) {
+                    self.undelegate(d.ticket);
+                }
             }
             Cmd::Undelegate { ticket } => self.undelegate(ticket),
             Cmd::Pause { id, reply } => {
@@ -720,6 +841,9 @@ impl State {
             return Err(OrchError::Closed);
         }
         let id = self.register(spec, VecDeque::new(), AgentState::Idle);
+        if let Some(a) = self.agents.get_mut(&id) {
+            a.keep = true;
+        }
         self.launch(id);
         Ok(id)
     }
@@ -763,6 +887,7 @@ impl State {
             exceeded: false,
             last_end: None,
             borrowed: Vec::new(),
+            keep: false,
         };
         self.agents.insert(id, agent);
         self.emit(Update::State { id, state });
@@ -813,12 +938,10 @@ impl State {
         }
     }
 
-    fn delegate(
-        &mut self,
-        parent: AgentId,
-        child: AgentId,
-        text: String,
-    ) -> Result<Delegation, OrchError> {
+    /// Lo que comparten `delegate` y `park`: quien espera está en pleno
+    /// turno, el encargado existe, y el encargo no cierra un ciclo ni anida
+    /// demasiado.
+    fn check_delegation(&self, parent: AgentId, child: AgentId) -> Result<(), OrchError> {
         if self.closing {
             return Err(OrchError::Closed);
         }
@@ -826,34 +949,38 @@ impl State {
         if p.stopping || p.state != AgentState::Running || !p.prompted {
             return Err(OrchError::State(p.state));
         }
-        let pname = p.spec.name.clone();
         let c = self.agents.get(&child).ok_or(OrchError::Unknown(child))?;
-        let cname = c.spec.name.clone();
-        let chain = self.ancestors(parent);
-        if child == parent || chain.contains(&child) {
+        let (pname, cname) = (&p.spec.name, &c.spec.name);
+        // Un ciclo de esperas no se resolvería nunca: es un error, no una espera.
+        if child == parent || self.reaches(child, parent) {
             return Err(OrchError::Delegation(format!(
                 "{cname} espera la respuesta de {pname}: el encargo sería un ciclo"
             )));
         }
-        if chain.len() >= MAX_DEPTH {
+        let depth = self.ancestors(parent).len();
+        if depth >= MAX_DEPTH {
             return Err(OrchError::Delegation(format!(
-                "{pname} ya está a {} encargos del autor; el máximo es {MAX_DEPTH}",
-                chain.len()
+                "{pname} ya está a {depth} encargos del autor; el máximo es {MAX_DEPTH}"
             )));
         }
+        Ok(())
+    }
+
+    fn delegate(
+        &mut self,
+        parent: AgentId,
+        child: AgentId,
+        text: String,
+    ) -> Result<Delegation, OrchError> {
+        self.check_delegation(parent, child)?;
+        let c = &self.agents[&child];
         if c.stopping || c.state != AgentState::Idle {
             return Err(OrchError::State(c.state));
         }
         if let Some(e) = c.usage.exceeded(&c.spec.budget) {
             return Err(OrchError::Budget(e));
         }
-        let was_waiting = self.waiting(parent);
-        let ticket = self.next_ticket;
-        self.next_ticket += 1;
-        self.delegations.insert(ticket, (parent, child));
-        if !was_waiting {
-            self.clock_off(parent);
-        }
+        let d = self.add_edge(parent, child, true);
         if let Some(c) = self.agents.get_mut(&child) {
             c.pending.push_back(text);
         }
@@ -861,29 +988,56 @@ impl State {
         self.queue.push_front(child);
         self.set_state(child, AgentState::Queued);
         self.pump();
-        Ok(Delegation {
+        Ok(d)
+    }
+
+    fn park(&mut self, parent: AgentId, child: AgentId) -> Result<Delegation, OrchError> {
+        self.check_delegation(parent, child)?;
+        let d = self.add_edge(parent, child, false);
+        // El cupo que cede puede arrancar a quien espera.
+        self.pump();
+        Ok(d)
+    }
+
+    fn add_edge(&mut self, parent: AgentId, child: AgentId, turn: bool) -> Delegation {
+        let was_waiting = self.waiting(parent);
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.delegations.insert(
+            ticket,
+            Edge {
+                parent,
+                child,
+                turn,
+            },
+        );
+        if !was_waiting {
+            self.clock_off(parent);
+        }
+        Delegation {
             ticket,
             parent,
             child,
-        })
-    }
-
-    fn undelegate(&mut self, ticket: u64) {
-        if let Some((parent, _)) = self.delegations.remove(&ticket) {
-            self.clock_on(parent);
         }
     }
 
-    /// Cierra los encargos de `id`: el que hacía (quien lo esperaba vuelve a
-    /// ocupar su cupo) y los que esperaba (su turno acabó).
+    fn undelegate(&mut self, ticket: u64) {
+        if let Some(e) = self.delegations.remove(&ticket) {
+            self.clock_on(e.parent);
+        }
+    }
+
+    /// Cierra los encargos de `id`: el turno que hacía (quien lo esperaba
+    /// vuelve a ocupar su cupo) y los que esperaba (su turno acabó). Quien
+    /// espera a que `id` quede libre sigue esperando: ahora lo intentará.
     fn finish_delegations(&mut self, id: AgentId) {
         let mut parents = Vec::new();
-        self.delegations.retain(|_, (p, c)| {
-            if *c == id {
-                parents.push(*p);
+        self.delegations.retain(|_, e| {
+            if e.turn && e.child == id {
+                parents.push(e.parent);
                 false
             } else {
-                *p != id
+                e.parent != id
             }
         });
         for p in parents {
@@ -1650,12 +1804,19 @@ impl State {
             }
             AgentState::Queued => {
                 a.pending.clear();
-                if let Some(h) = a.launch.take() {
-                    // Lanzándose con cupo: se aborta (el proceso muere con el
-                    // futuro) y el cupo queda libre ya, no al acabar el arranque.
-                    h.abort();
-                    a.launch_seq += 1;
+                if a.launch.is_some() {
+                    // Lanzándose con cupo: el cupo queda libre ya, no al acabar
+                    // el arranque.
                     a.slot = false;
+                    // Lanzado para este turno, se aborta (el proceso muere con
+                    // el futuro). Con `start` es la instancia de una sesión:
+                    // sigue arrancando y queda en reposo.
+                    if !a.keep
+                        && let Some(h) = a.launch.take()
+                    {
+                        h.abort();
+                        a.launch_seq += 1;
+                    }
                 }
                 self.queue.retain(|q| *q != id);
                 self.set_state(id, AgentState::Idle);

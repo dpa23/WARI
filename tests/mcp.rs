@@ -285,6 +285,23 @@ async fn token_malo_cierra_la_conexion() {
     .await
     .unwrap();
     assert!(closed_long);
+
+    // Un token retirado ya no entra; los demás, sí.
+    srv.revoke(|c| c == "uno");
+    let (gone, alive) = tokio::task::spawn_blocking(move || {
+        let ping = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let mut c1 = BlockingClient::connect(addr, &t1);
+        let _ = c1.writer.write_all(ping);
+        let _ = c1.writer.flush();
+        let mut c2 = BlockingClient::connect(addr, &t2);
+        let _ = c2.writer.write_all(ping);
+        let _ = c2.writer.flush();
+        (c1.recv().is_none(), c2.recv().is_some())
+    })
+    .await
+    .unwrap();
+    assert!(gone, "el token retirado debía cerrar la conexión");
+    assert!(alive, "el otro token debía seguir valiendo");
 }
 
 #[tokio::test]

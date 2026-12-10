@@ -29,7 +29,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use crate::orch::{AgentId, AgentSpec, BoxFuture, Driver, Gate, Launcher, TurnEnd, TurnEvent};
 use crate::proc::Process;
 pub use broker::PermissionPolicy;
-use harness::{Control, Hub};
+use harness::{Control, Hub, Seat};
 use registry::Registry;
 
 pub(crate) enum Order {
@@ -174,7 +174,7 @@ impl Launcher for SouthLauncher {
                 cwd,
                 gate,
                 permissions,
-                hub,
+                seat: Arc::new(hub.seat(id)),
                 setup,
                 orders: orders.clone(),
             };
@@ -241,7 +241,8 @@ struct SessionCtx {
     cwd: PathBuf,
     gate: Gate,
     permissions: PermissionPolicy,
-    hub: Arc<Hub>,
+    /// Su entrada en el hub; se borra al terminar la sesión.
+    seat: Arc<Seat>,
     setup: SessionSetup,
     /// Para que el hub le haga llegar peticiones de la cara norte.
     orders: mpsc::UnboundedSender<Order>,
@@ -261,15 +262,15 @@ fn usable_mcp(servers: Vec<McpServer>, caps: &McpCapabilities) -> Vec<McpServer>
 }
 
 /// Lleva al harness lo que el agente anuncia fuera de los turnos.
-fn note_harness(hub: &Hub, id: AgentId, u: &SessionUpdate) {
+fn note_harness(seat: &Seat, u: &SessionUpdate) {
     match u {
         SessionUpdate::AvailableCommandsUpdate(c) => {
-            hub.update(id, |h| h.commands = c.available_commands.clone());
+            seat.update(|h| h.commands = c.available_commands.clone());
         }
         SessionUpdate::ConfigOptionUpdate(c) => {
-            hub.update(id, |h| h.config = c.config_options.clone());
+            seat.update(|h| h.config = c.config_options.clone());
         }
-        SessionUpdate::CurrentModeUpdate(m) => hub.update(id, |h| {
+        SessionUpdate::CurrentModeUpdate(m) => seat.update(|h| {
             if let Some(modes) = h.modes.as_mut() {
                 modes.current_mode_id = m.current_mode_id.clone();
             }
@@ -279,8 +280,8 @@ fn note_harness(hub: &Hub, id: AgentId, u: &SessionUpdate) {
 }
 
 /// Atiende una petición de la cara norte sin detener la sesión.
-fn control(cx: &ConnectionTo<Agent>, sid: &SessionId, hub: &Arc<Hub>, id: AgentId, c: Control) {
-    let (cx2, sid, hub) = (cx.clone(), sid.clone(), hub.clone());
+fn control(cx: &ConnectionTo<Agent>, sid: &SessionId, seat: &Arc<Seat>, c: Control) {
+    let (cx2, sid, seat) = (cx.clone(), sid.clone(), seat.clone());
     let _ = cx.spawn(async move {
         match c {
             Control::SetConfig {
@@ -293,7 +294,7 @@ fn control(cx: &ConnectionTo<Agent>, sid: &SessionId, hub: &Arc<Hub>, id: AgentI
                     .block_task()
                     .await
                     .map(|resp| {
-                        hub.update(id, |h| h.config = resp.config_options.clone());
+                        seat.update(|h| h.config = resp.config_options.clone());
                         resp.config_options
                     })
                     .map_err(|e| e.to_string());
@@ -305,7 +306,7 @@ fn control(cx: &ConnectionTo<Agent>, sid: &SessionId, hub: &Arc<Hub>, id: AgentI
                     .block_task()
                     .await;
                 if r.is_ok() {
-                    hub.update(id, |h| {
+                    seat.update(|h| {
                         if let Some(m) = h.modes.as_mut() {
                             m.current_mode_id = mode;
                         }
@@ -330,14 +331,14 @@ async fn run_session(
         cwd,
         gate,
         permissions,
-        hub,
+        seat,
         setup,
         orders: orders_tx,
     } = ctx;
     let Pipes { stdin, stdout } = pipes;
     let slot: TurnSlot = Arc::default();
     let meter = Arc::new(broker::TokenMeter::default());
-    let (slot_n, meter_n, hub_n) = (slot.clone(), meter.clone(), hub.clone());
+    let (slot_n, meter_n, seat_n) = (slot.clone(), meter.clone(), seat.clone());
     let write_gate = gate.clone();
     let root = cwd.clone();
     let read_root = cwd.clone();
@@ -348,7 +349,7 @@ async fn run_session(
         .name("wari-south")
         .on_receive_notification(
             async move |n: SessionNotification, _cx| {
-                note_harness(&hub_n, id, &n.update);
+                note_harness(&seat_n, &n.update);
                 if let Some(tx) = slot_n.lock().expect("slot").as_ref() {
                     for ev in broker::events_from_update(&n.update, &meter_n) {
                         let _ = tx.send(ev);
@@ -424,13 +425,13 @@ async fn run_session(
                         preamble = Some(text);
                     }
                 }
-                hub.update(id, |h| h.caps = Some(caps));
+                seat.update(|h| h.caps = Some(caps));
                 let session = cx.send_request(req).block_task().await?;
-                hub.update(id, |h| {
+                seat.update(|h| {
                     h.modes = session.modes.clone();
                     h.config = session.config_options.clone().unwrap_or_default();
                 });
-                hub.attach(id, orders_tx.clone());
+                seat.attach(orders_tx.clone());
                 if let Some(r) = ready.take() {
                     let _ = r.send(Ok(()));
                 }
@@ -440,7 +441,7 @@ async fn run_session(
                         Order::Cancel => {
                             let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
                         }
-                        Order::Control(c) => control(&cx, &session_id, &hub, id, c),
+                        Order::Control(c) => control(&cx, &session_id, &seat, c),
                         Order::Prompt { text, events, done } => {
                             let text = match preamble.take() {
                                 // Un comando `/` llega tal cual: el preámbulo espera.
@@ -479,7 +480,7 @@ async fn run_session(
                                         Some(Order::Cancel) => {
                                             let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
                                         }
-                                        Some(Order::Control(c)) => control(&cx, &session_id, &hub, id, c),
+                                        Some(Order::Control(c)) => control(&cx, &session_id, &seat, c),
                                         // El supervisor no manda otro prompt a mitad de turno.
                                         Some(Order::Prompt { .. }) => {}
                                         // Se soltó el driver (tras `shutdown`): aunque un
@@ -497,7 +498,8 @@ async fn run_session(
             },
         )
         .await;
-    hub.remove(id);
+    // Ya, aunque algún `control` en vuelo aún tenga el `Seat`.
+    seat.close();
     if let (Err(e), Some(r)) = (result, ready.take()) {
         let _ = r.send(Err(format!("ACP: {e}")));
     }

@@ -1266,3 +1266,93 @@ async fn el_reloj_del_padre_no_corre_mientras_espera() {
     until(&h, p, AgentState::Idle).await;
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn esperar_a_un_agente_ocupado_cede_el_cupo() {
+    let (h, l) = sup(vec![], 1);
+    let p = h.submit(spec("p"), "x").await.unwrap();
+    until(&h, p, AgentState::Running).await;
+    // `c` espera en la cola: el único cupo es de `p`.
+    let c = h.submit(spec("c"), "lo suyo").await.unwrap();
+    assert_eq!(state_of(&h, c).await, AgentState::Queued);
+    assert_eq!(
+        h.delegate(p, c, "ayuda").await,
+        Err(OrchError::State(AgentState::Queued))
+    );
+    // Mientras `p` espera a que `c` quede libre, cede su cupo: `c` arranca.
+    let w = h.park(p, c).await.unwrap();
+    until(&h, c, AgentState::Running).await;
+    // Esperar a quien te espera es un ciclo, con encargo o sin él.
+    assert!(matches!(
+        h.delegate(c, p, "vuelta").await,
+        Err(OrchError::Delegation(_))
+    ));
+    assert!(matches!(h.park(c, p).await, Err(OrchError::Delegation(_))));
+    // Libre ya, `p` deja de esperar y le encarga su turno.
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, c, AgentState::Idle).await;
+    h.undelegate(w);
+    h.delegate(p, c, "ayuda").await.unwrap();
+    until(&h, c, AgentState::Running).await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelar_el_turno_en_cola_no_aborta_el_arranque_de_una_sesion() {
+    let hold = Arc::new(Notify::new());
+    let (h, l) = sup_with(vec![], 1, Some(hold.clone()));
+    // Lanzado con `start` (la instancia de una sesión), recibe un turno
+    // mientras arranca y se cancela antes de que empiece.
+    let a = h.start(spec("a")).await.unwrap();
+    h.prompt(a, "x").await.unwrap();
+    h.cancel(a).await.unwrap();
+    assert_eq!(state_of(&h, a).await, AgentState::Idle);
+    // El arranque sigue y el siguiente turno lo aprovecha.
+    hold.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(l.dropped.load(Ordering::SeqCst), 0, "arranque abortado");
+    assert_eq!(state_of(&h, a).await, AgentState::Idle);
+    h.prompt(a, "y").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    assert_eq!(l.probes.lock().unwrap().len(), 1, "un solo lanzamiento");
+    h.shutdown().await;
+}
+
+/// Sondea `fut` una sola vez, sin ceder el hilo a otras tareas.
+fn poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> std::task::Poll<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    std::pin::Pin::new(fut).poll(&mut cx)
+}
+
+#[tokio::test]
+async fn un_encargo_cuya_respuesta_nadie_espera_se_deshace() {
+    let (h, l) = sup(vec![], 1);
+    let p = h.submit(spec("p"), "x").await.unwrap();
+    until(&h, p, AgentState::Running).await;
+    let c = h.start(spec("c")).await.unwrap();
+    // Quien encarga se suelta antes de que el supervisor responda: un solo
+    // sondeo manda la orden (el supervisor aún no corre).
+    {
+        let fut = h.delegate(p, c, "uno");
+        tokio::pin!(fut);
+        assert!(poll_once(&mut fut).is_pending());
+    }
+    // El supervisor deshace el encargo y cancela su turno.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    until(&h, c, AgentState::Idle).await;
+    // Ahora se suelta después de la respuesta, sin haberla leído.
+    {
+        let fut = h.delegate(p, c, "dos");
+        tokio::pin!(fut);
+        assert!(poll_once(&mut fut).is_pending());
+        until(&h, c, AgentState::Running).await;
+    }
+    until(&h, c, AgentState::Idle).await;
+    // `p` ya no espera: vuelve a ocupar su cupo y `q` no corre.
+    let q = h.submit(spec("q"), "x").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(state_of(&h, q).await, AgentState::Queued);
+    l.probes.lock().unwrap()[0].release.notify_one();
+    until(&h, q, AgentState::Running).await;
+    h.shutdown().await;
+}

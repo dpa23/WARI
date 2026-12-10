@@ -17,7 +17,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::{North, send_chunk};
 use crate::mcp::server::{Progress, ToolDef, ToolOutput, Tools};
-use crate::orch::{AgentId, AgentState, BoxFuture, Delegation, OrchError, Update};
+use crate::orch::{AgentId, AgentState, BoxFuture, Delegation, Handle, OrchError, Update};
 
 /// Cuánto espera un encargo a que el agente pedido quede libre.
 const BUSY_LIMIT: Duration = Duration::from_secs(600);
@@ -239,11 +239,16 @@ impl North {
                 Err(OrchError::State(
                     AgentState::Queued | AgentState::Running | AgentState::Paused,
                 )) => {
+                    // Mientras espera cede su cupo: si no, un `child` en cola
+                    // podría no arrancar nunca.
+                    let parked = match self.handle.park(caller.id, child).await {
+                        Ok(d) => Parked(self.handle.clone(), d),
+                        Err(e) => return fail(format!("no se pudo encargar a {profile}: {e}")),
+                    };
                     progress.send(format!("{profile} está ocupado; el encargo espera"));
-                    if tokio::time::timeout_at(deadline, idle(rx, child))
-                        .await
-                        .is_err()
-                    {
+                    let waited = tokio::time::timeout_at(deadline, idle(rx, child)).await;
+                    drop(parked);
+                    if waited.is_err() {
                         return fail(format!(
                             "{profile} siguió ocupado más de {} minutos",
                             BUSY_LIMIT.as_secs() / 60
@@ -369,6 +374,16 @@ impl Drop for Pending {
         }
         self.north.handle.undelegate(self.d);
         self.north.track(&self.key, self.d.child, false);
+    }
+}
+
+/// Espera a que un agente ocupado quede libre (ver `Handle::park`); al
+/// soltarse, deja de esperar.
+struct Parked(Handle, Delegation);
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        self.0.undelegate(self.1);
     }
 }
 

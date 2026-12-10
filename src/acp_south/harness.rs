@@ -6,7 +6,8 @@
 //! por eso va de sur a norte sin pasar por el supervisor.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommand, SessionConfigId, SessionConfigOption,
@@ -48,12 +49,15 @@ pub(crate) enum Control {
 struct Entry {
     harness: Harness,
     orders: Option<mpsc::UnboundedSender<Order>>,
+    /// La sesión que la llena (ver [`Seat`]).
+    session: u64,
 }
 
 /// Registro compartido de harnesses, por agente.
 pub struct Hub {
     entries: Mutex<HashMap<AgentId, Entry>>,
     changes: broadcast::Sender<AgentId>,
+    next_session: AtomicU64,
 }
 
 impl Default for Hub {
@@ -61,6 +65,7 @@ impl Default for Hub {
         Self {
             entries: Mutex::default(),
             changes: broadcast::channel(256).0,
+            next_session: AtomicU64::new(0),
         }
     }
 }
@@ -110,30 +115,36 @@ impl Hub {
         orders.send(Order::Control(c)).map_err(|_| gone())
     }
 
-    /// Modifica el harness del agente y avisa del cambio.
-    pub(crate) fn update(&self, id: AgentId, f: impl FnOnce(&mut Harness)) {
-        {
-            let mut m = self.lock();
-            let e = m.entry(id).or_insert_with(|| Entry {
+    /// Abre la entrada de una sesión nueva de `id`. La de una sesión anterior
+    /// del mismo agente (un lanzamiento abortado que aún se cierra) deja de
+    /// contar: lo que escriba después se descarta.
+    pub(crate) fn seat(self: &Arc<Self>, id: AgentId) -> Seat {
+        let session = self.next_session.fetch_add(1, Ordering::Relaxed);
+        self.lock().insert(
+            id,
+            Entry {
                 harness: Harness::default(),
                 orders: None,
-            });
-            f(&mut e.harness);
-        }
+                session,
+            },
+        );
         let _ = self.changes.send(id);
-    }
-
-    /// La sesión del agente está abierta: ya admite peticiones.
-    pub(crate) fn attach(&self, id: AgentId, orders: mpsc::UnboundedSender<Order>) {
-        if let Some(e) = self.lock().get_mut(&id) {
-            e.orders = Some(orders);
+        Seat {
+            hub: self.clone(),
+            id,
+            session,
         }
-        self.update(id, |h| h.ready = true);
     }
 
-    /// La sesión del agente terminó.
-    pub(crate) fn remove(&self, id: AgentId) {
-        self.lock().remove(&id);
+    /// Aplica `f` a la entrada de `id` si sigue siendo de `session`, y avisa.
+    fn with(&self, id: AgentId, session: u64, f: impl FnOnce(&mut Entry)) {
+        {
+            let mut m = self.lock();
+            match m.get_mut(&id) {
+                Some(e) if e.session == session => f(e),
+                _ => return,
+            }
+        }
         let _ = self.changes.send(id);
     }
 
@@ -142,6 +153,67 @@ impl Hub {
     }
 }
 
+/// La entrada de una sesión en el [`Hub`]. Al soltarse (la sesión terminó)
+/// la borra, salvo que ya sea de una sesión posterior del mismo agente.
+pub(crate) struct Seat {
+    hub: Arc<Hub>,
+    id: AgentId,
+    session: u64,
+}
+
+impl Seat {
+    /// Modifica el harness del agente y avisa del cambio.
+    pub(crate) fn update(&self, f: impl FnOnce(&mut Harness)) {
+        self.hub.with(self.id, self.session, |e| f(&mut e.harness));
+    }
+
+    /// La sesión del agente está abierta: ya admite peticiones.
+    pub(crate) fn attach(&self, orders: mpsc::UnboundedSender<Order>) {
+        self.hub.with(self.id, self.session, |e| {
+            e.orders = Some(orders);
+            e.harness.ready = true;
+        });
+    }
+
+    /// La sesión terminó: borra su entrada. Lo que llegue después se descarta.
+    pub(crate) fn close(&self) {
+        let mut m = self.hub.lock();
+        if m.get(&self.id).is_some_and(|e| e.session == self.session) {
+            m.remove(&self.id);
+            drop(m);
+            let _ = self.hub.changes.send(self.id);
+        }
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 fn gone() -> String {
     "el agente no tiene una sesión abierta".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn una_sesion_vieja_no_toca_la_entrada_de_la_nueva() {
+        let hub = Arc::new(Hub::default());
+        let id = AgentId(1);
+        // Un lanzamiento abortado aún se cierra cuando ya corre el siguiente.
+        let old = hub.seat(id);
+        let new = hub.seat(id);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        new.attach(tx);
+        old.update(|h| h.caps = Some(AgentCapabilities::default()));
+        assert!(hub.get(id).is_some_and(|h| h.caps.is_none()));
+        drop(old);
+        assert!(hub.get(id).is_some_and(|h| h.ready));
+        new.close();
+        assert!(hub.get(id).is_none());
+    }
 }

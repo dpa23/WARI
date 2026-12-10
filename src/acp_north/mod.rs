@@ -199,6 +199,8 @@ impl North {
                 drop(st);
                 // Y el de WARI, con un token que dice quién llama.
                 if let (Some(server), Some(exe), Some(key)) = (setup_mcp.get(), &exe, key) {
+                    // El del lanzamiento anterior de este agente ya no sirve.
+                    server.revoke(|c| c.id == id);
                     let token = server.register(Caller {
                         id,
                         profile: spec.profile.clone(),
@@ -1061,7 +1063,8 @@ fn prompt_text(req: &PromptRequest) -> String {
             ContentBlock::ResourceLink(l) => Some(format!("[{}]({})", l.name, l.uri)),
             ContentBlock::Resource(r) => match &r.resource {
                 EmbeddedResourceResource::TextResourceContents(t) => {
-                    Some(format!("\n[{}]\n```\n{}\n```\n", t.uri, t.text))
+                    let f = fence(&t.text);
+                    Some(format!("\n[{}]\n{f}\n{}\n{f}\n", t.uri, t.text))
                 }
                 _ => None,
             },
@@ -1069,6 +1072,13 @@ fn prompt_text(req: &PromptRequest) -> String {
         })
         .collect::<Vec<_>>()
         .join("")
+}
+
+/// Valla de bloque de código para `text`: más larga que cualquier racha de
+/// comillas invertidas que contenga, para que no lo cierre antes de tiempo.
+fn fence(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    "`".repeat(longest.max(2) + 1)
 }
 
 /// Id de llamada a herramienta único en la sesión de Zed: dos hijos pueden
@@ -1203,6 +1213,16 @@ pub async fn run_stdio() -> agent_client_protocol::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::fence;
+
+    #[test]
+    fn la_valla_de_un_adjunto_es_mas_larga_que_sus_comillas() {
+        assert_eq!(fence("sin comillas"), "```");
+        assert_eq!(fence("`a` y ``b``"), "```");
+        assert_eq!(fence("```rust\nfn x() {}\n```"), "````");
+        assert_eq!(fence("`````"), "``````");
+    }
+
     use super::agent_name;
 
     #[test]
