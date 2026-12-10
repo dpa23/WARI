@@ -30,7 +30,14 @@ jobs:
           if [ "$code" -ne 0 ]; then
             # Los logs del CI exigen sesión para leerse; las anotaciones son
             # públicas y dejan ver por qué falló sin abrir el visor.
-            grep -nE '^(error|warning)(\[|:)|panicked at|^test .* FAILED|^ +--> ' check.log | head -10 | while IFS= read -r l; do echo "::error::${l:0:400}"; done
+            echo "::error::check.sh salió con $code ($(wc -l < check.log) líneas)"
+            echo "::notice::$(bash --version | head -1); cargo: $(command -v cargo) $(cargo --version 2>&1)"
+            if [ ! -s check.log ]; then
+              # Sin salida: la traza dice dónde se cortó.
+              bash -x scripts/check.sh > trace.log 2>&1
+              tail -9 trace.log | while IFS= read -r l; do echo "::error::${l:0:400}"; done
+            fi
+            grep -nE '^(error|warning)(\[|:)|panicked at|^test .* FAILED|^ +--> ' check.log | head -9 | while IFS= read -r l; do echo "::error::${l:0:400}"; done
             tail -10 check.log | while IFS= read -r l; do echo "::warning::${l:0:400}"; done
           fi
           cat check.log

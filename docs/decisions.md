@@ -317,3 +317,4 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
   - Linux y macOS corren `scripts/check.sh`.
   - Windows corre `cargo build` y `clippy`.
   - Sin acciones de terceros: la toolchain se instala con `rustup`.
+  - Primera ejecución (2026-12-10): en Linux falló una prueba de pausa que esperaba el estado `T` de un `sh` con un bucle de `sleep`. En Ubuntu `sh` es dash, que lanza los comandos en primer plano con `vfork`: un `SIGSTOP` antes del `exec` deja al hijo detenido y al padre en `D`, esperándolo, sin llegar a `T`. Para el producto da igual (el agente tampoco avanza, y `resume` o `kill` lo sacan); la prueba ahora espera con `wait` a un hijo en segundo plano. En macOS, `check.sh` salió con 1 sin escribir nada; si se repite, el paso lo vuelve a correr con `bash -x` y publica el final de la traza como anotaciones.
