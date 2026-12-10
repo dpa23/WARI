@@ -147,7 +147,8 @@ El tráfico real, saneado, está en `testdata/acp/`.
 - No se ofrece `terminal` a los agentes: ejecutan sus comandos por su cuenta.
 - No hay worktrees por agente: el aislamiento entre agentes concurrentes lo dan la propiedad de archivos y los checkpoints.
 - Hay una instancia de cada agente por sesión: un encargo a un agente ocupado espera a que termine (hasta 10 minutos). Encargar a quien espera tu respuesta (un ciclo) o anidar más de 3 encargos es un error.
-- Mientras espera un encargo, un agente cede su cupo; al volver lo recupera aunque se pase un momento de `max_active`.
+- Mientras espera un encargo (o a que el encargado quede libre), un agente cede su cupo; al volver lo recupera aunque se pase un momento de `max_active`.
+- Cancelar en Zed cancela también los encargos en vuelo. Si el agente que encargó algo termina su turno sin esperar la respuesta, el encargo se cancela.
 - El servidor MCP escucha en `127.0.0.1` con un puerto libre; cada agente se identifica con un token propio de 128 bits.
 
 ## Desarrollo

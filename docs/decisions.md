@@ -322,6 +322,13 @@ El autor probó R0–R7 en Zed: un supervisor con `@` manual no era lo que busca
 - **Cancelar.** `session/cancel` cancela al agente del chat y a los encargados en vuelo de la sesión. Si el cliente MCP cancela la llamada o se desconecta, el futuro de `ask` se suelta y su guarda cancela el turno encargado y cierra el encargo.
 - **Modo auto (R10).** El principal recibe instrucciones con los demás agentes, su descripción y cuándo usar `ask`. Van como prompt de sistema si el hijo lo admite y, si no, delante de su primer mensaje que no sea un comando. Las `instructions` del servidor MCP explican `ask` a todos.
 - **Prueba real:** en modo auto, claude-agent-acp 0.116.0 encontró `wari: ask` (con su `ToolSearch`), se lo encargó a opencode y contestó con su resultado. Zed mostró la tarjeta «claude → opencode: Calcula 17*23…». Al cerrar no quedó ningún proceso.
+- **Tras las revisiones** (`/code-review` y agy):
+  - **Esperar a un agente ocupado también cede el cupo** (`Handle::park`, un encargo sin turno). Si no, con todos los cupos esperando, el agente en cola no arrancaba nunca. Los ciclos cuentan también estas esperas.
+  - **Un encargo sin nadie que lo espere se deshace:** si quien encargó termina su turno, si su `ask` se suelta a mitad (el supervisor o el asa, según quién llegó antes) o si Zed cancela antes de que el encargo esté anotado.
+  - **Lo prestado vuelve a quien lo prestó.** Si el del medio de una cadena acaba antes, el préstamo pasa a debérsele al anterior. Al parar a un encargado vuelve ya, sin esperar a que muera su proceso, porque un agente que se para no reclama nada más.
+  - **Lo que Zed recibe tras cancelar:** ACP pide que las actualizaciones lleguen antes de la respuesta al turno. Tras una cancelación, la respuesta espera hasta 5 s a que se cierren las tarjetas de los encargos en vuelo. Un `ask` soltado cierra la suya como fallida.
+  - **Cancelar el turno en cola de la instancia de una sesión** ya no aborta su arranque: queda en reposo con su sesión abierta.
+  - **El harness de cada sesión va en su propia entrada del hub** (`Seat`): la de un lanzamiento abortado no borra la del siguiente.
 
 ## 2026-12-09 · Revisiones cruzadas y CI
 - Siete revisiones de agy (Gemini 4 en herdr; las seis primeras en modo plan). Cada hallazgo se verificó en el código antes de aplicarlo.

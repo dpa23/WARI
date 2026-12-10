@@ -44,15 +44,16 @@ La rama está en GitHub y la CI pasa en Linux, macOS y Windows (2026-12-10). Pen
 
 ### R9 — Agentes que se hablan
 - Servidor MCP `wari` para cada hijo, con un puente `wari mcp` por stdio y un token por agente. Herramientas: `ask` (encarga un turno a otro agente y devuelve su texto y los archivos que cambió) y `agents`.
-- En el supervisor, `Handle::delegate`: quien espera cede su cupo y no gasta tiempo, el encargado puede editar sus archivos, y un ciclo o más de 3 niveles es un error.
-- Tarjetas «claude → opencode: …» en Zed; cancelar en Zed cancela también los encargos.
-- Probado con claude-agent-acp encargando a opencode. Pruebas: 9 del servidor MCP, 36 del supervisor y 26 de extremo a extremo.
+- En el supervisor, `Handle::delegate`: quien espera cede su cupo y no gasta tiempo, el encargado puede editar sus archivos, y un ciclo o más de 3 niveles es un error. `Handle::park`: esperar a un agente ocupado también cede el cupo.
+- Tarjetas «claude → opencode: …» en Zed. Cancelar en Zed cancela también los encargos, y la respuesta espera a que se cierren sus tarjetas; si quien encargó acaba su turno, el encargo se cancela.
+- Probado con claude-agent-acp encargando a opencode, otra vez tras las revisiones, sin huérfanos (`scripts/orphans.sh`). Pruebas: 114 de la biblioteca, 9 del servidor MCP, 44 del supervisor y 27 de extremo a extremo.
 
 ### R10 — Modo auto
 - Por omisión, los mensajes van al agente principal, que recibe instrucciones para repartir el trabajo (prompt de sistema o preámbulo).
 
 ### Revisiones
 - Siete rondas de agy (Gemini 4, en herdr) y `/code-review` (high) sobre la rama, cada hallazgo verificado antes de aplicarlo y con una prueba que falla sin el arreglo. `/security-review`: los arreglos los hizo agy (`39ad457`) y Claude los revisó después. Detalle en `docs/decisions.md`.
+- R8–R10: `/code-review` (high) con 6 hallazgos (`7e9a310`) y revisión cruzada de agy con 8, uno repetido (`778edb6`); todos verificados y con su prueba de mutación. Al probarlos apareció otro: un `ask` soltado a mitad dejaba su tarjeta girando en Zed.
 
 ### Límites conocidos (ver `docs/decisions.md`)
 - Un descendiente con `setsid` escapa del grupo.
