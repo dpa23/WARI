@@ -935,3 +935,140 @@ async fn el_selector_cambia_de_agente_y_sus_opciones() {
         r[6]
     );
 }
+
+/// Un proyecto con dos agentes de eco: `echo`, el principal, y `eco2`.
+fn two_agents(name: &str, max_active: usize) -> std::path::PathBuf {
+    let d = project(name, "allow");
+    let cfg = serde_json::json!({
+        "permissions": "allow",
+        "default_agent": "echo",
+        "max_active": max_active,
+        "agents": {
+            "echo": { "command": env!("CARGO_BIN_EXE_wari"), "args": ["acp", "--echo"] },
+            "eco2": { "command": env!("CARGO_BIN_EXE_wari"), "args": ["acp", "--echo"] }
+        }
+    });
+    std::fs::write(user_cfg(&d), cfg.to_string()).unwrap();
+    d
+}
+
+#[tokio::test]
+async fn un_agente_encarga_trabajo_a_otro_por_mcp() {
+    // Con cupo 1: el principal cede el suyo mientras espera.
+    let d = two_agents("encargo", 1);
+    let t = session_with(
+        &d,
+        &["ask --escribe a.txt eco2 write a.txt dos", "/wari status"],
+        PermissionOptionKind::AllowOnce,
+        false,
+    )
+    .await;
+    let r = &t.texts;
+    // El encargado editó el archivo que el principal escribió en ese mismo
+    // turno: sin choque ni pausa.
+    assert!(
+        r[0].contains("respuesta de eco2: escrito a.txt"),
+        "{:?}",
+        r[0]
+    );
+    assert!(r[0].contains("Archivos que cambió: a.txt"), "{:?}", r[0]);
+    assert!(!r[0].contains("choque"), "{:?}", r[0]);
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "dos");
+    // El encargo se ve en Zed como una tarjeta.
+    assert!(t.calls.iter().any(|c| c == "wari-ask-1"), "{:?}", t.calls);
+    assert!(
+        r[1].contains("echo.1 | Idle") && r[1].contains("eco2.1 | Idle"),
+        "{:?}",
+        r[1]
+    );
+}
+
+#[tokio::test]
+async fn el_principal_recibe_las_instrucciones_una_vez() {
+    let d = two_agents("instrucciones", 2);
+    let r = session(
+        &d,
+        &["instrucciones", "instrucciones", "/eco2 instrucciones"],
+        PermissionOptionKind::AllowOnce,
+    )
+    .await;
+    // Solo el principal del modo auto, y solo en su primer mensaje.
+    assert!(
+        r[0].contains("instrucciones: Trabajas dentro de WARI"),
+        "{:?}",
+        r[0]
+    );
+    assert!(r[0].contains("- eco2:"), "{:?}", r[0]);
+    assert!(r[1].contains("instrucciones: ninguna"), "{:?}", r[1]);
+    assert!(r[2].contains("instrucciones: ninguna"), "{:?}", r[2]);
+}
+
+#[tokio::test]
+async fn cancelar_en_zed_cancela_el_encargo() {
+    let d = two_agents("cancelar-encargo", 2);
+    let mut child = spawn_wari(&d);
+    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let chunks: Arc<Mutex<String>> = Arc::default();
+    let sink = chunks.clone();
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        Client
+            .v1()
+            .on_receive_notification(
+                async move |n: SessionNotification, _cx| {
+                    if let SessionUpdate::AgentMessageChunk(ContentChunk {
+                        content: ContentBlock::Text(t),
+                        ..
+                    }) = n.update
+                    {
+                        sink.lock().unwrap().push_str(&t.text);
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(
+                ByteStreams::new(stdin.compat_write(), stdout.compat()),
+                async |cx| {
+                    cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await?;
+                    let s = cx
+                        .send_request(NewSessionRequest::new(d.clone()))
+                        .block_task()
+                        .await?;
+                    let sid = s.session_id.clone();
+                    let prompt = |text: &str| {
+                        PromptRequest::new(
+                            sid.clone(),
+                            vec![ContentBlock::Text(TextContent::new(text.to_string()))],
+                        )
+                    };
+                    let long = cx.send_request(prompt("ask eco2 sleep 60000")).block_task();
+                    tokio::pin!(long);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    cx.send_notification(
+                        agent_client_protocol::v1::schema::CancelNotification::new(sid.clone()),
+                    )?;
+                    let r = (&mut long).await?;
+                    assert_eq!(r.stop_reason, StopReason::Cancelled);
+                    // El encargado también paró: su turno de 60 s no sigue.
+                    let mut status = String::new();
+                    for _ in 0..40 {
+                        chunks.lock().unwrap().clear();
+                        cx.send_request(prompt("/wari status")).block_task().await?;
+                        status = chunks.lock().unwrap().clone();
+                        if status.contains("eco2.1 | Idle") {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    assert!(status.contains("eco2.1 | Idle"), "{status}");
+                    Ok(())
+                },
+            ),
+    )
+    .await;
+    r.expect("timeout").expect("sesión");
+    let _ = child.kill().await;
+}

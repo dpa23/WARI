@@ -16,7 +16,12 @@
 //! - `spawn` → lanza un nieto `sleep 300` y dice su pid
 //! - `perm` → pide un permiso y cuenta qué contestó el cliente
 //! - `tokens <n>` → informa que el contexto creció en n tokens
+//! - `ask <agente> <mensaje…>` → encarga trabajo a `<agente>` por el servidor MCP `wari`
+//! - `ask --escribe <ruta> <agente> <mensaje…>` → escribe `del padre` en `<ruta>`
+//!   con `fs/write_text_file` y después encarga por MCP
 //! - `/uso` → su comando `/`: `uso: 42% (velocidad: <v>)`
+//! - `instrucciones` → las instrucciones de WARI que llegaron delante del
+//!   mensaje (`ninguna` si no llegaron)
 //! - otro → `eco: <texto>`
 //!
 //! Como un harness real, anuncia el comando `/uso`, una opción de sesión
@@ -30,16 +35,17 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification, ContentBlock,
-    ContentChunk, Diff, InitializeRequest, InitializeResponse, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
-    ReadTextFileRequest, RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
-    SessionMode, SessionModeState, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, TextContent,
-    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
-    WriteTextFileRequest,
+    ContentChunk, Diff, InitializeRequest, InitializeResponse, McpServer, McpServerStdio,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
+    PromptResponse, ReadTextFileRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOption, SessionId, SessionMode, SessionModeState, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+    TextContent, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    UsageUpdate, WriteTextFileRequest,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 
 #[derive(Default)]
@@ -49,6 +55,8 @@ struct Shared {
     cwd: std::path::PathBuf,
     /// Valor de la opción `velocidad` de cada sesión.
     speed: HashMap<String, String>,
+    /// Servidor MCP `wari` recibido al abrir cada sesión.
+    wari_mcp: HashMap<String, McpServerStdio>,
 }
 
 /// Las opciones de sesión del eco con su valor actual.
@@ -66,6 +74,9 @@ fn options(speed: &str) -> Vec<SessionConfigOption> {
         .category(SessionConfigOptionCategory::Speed),
     ]
 }
+
+/// Separa las instrucciones de WARI del primer mensaje (ver `acp_south`).
+const PREAMBLE_END: &str = "\n\n---\n\n";
 
 fn say(cx: &ConnectionTo<Client>, sid: &SessionId, update: SessionUpdate) {
     let _ = cx.send_notification(SessionNotification::new(sid.clone(), update));
@@ -126,6 +137,10 @@ pub async fn serve(transport: impl ConnectTo<Agent>) -> agent_client_protocol::R
         )
         .on_receive_request(
             async move |req: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
+                let wari_mcp = req.mcp_servers.into_iter().find_map(|srv| match srv {
+                    McpServer::Stdio(stdio) if stdio.name == "wari" => Some(stdio),
+                    _ => None,
+                });
                 let id = {
                     let mut s = s_new.lock().expect("estado");
                     s.next += 1;
@@ -133,6 +148,9 @@ pub async fn serve(transport: impl ConnectTo<Agent>) -> agent_client_protocol::R
                     let id = format!("echo-{}", s.next);
                     s.cancels.insert(id.clone(), Arc::new(Notify::new()));
                     s.speed.insert(id.clone(), "normal".into());
+                    if let Some(mcp) = wari_mcp {
+                        s.wari_mcp.insert(id.clone(), mcp);
+                    }
                     id
                 };
                 let r = responder.respond(
@@ -215,12 +233,13 @@ async fn run_prompt(
     req: PromptRequest,
 ) -> StopReason {
     let sid = req.session_id.clone();
-    let (cancel, cwd, speed) = {
+    let (cancel, cwd, speed, wari_mcp) = {
         let s = shared.lock().expect("estado");
         (
             s.cancels.get(&*sid.0).cloned().unwrap_or_default(),
             s.cwd.clone(),
             s.speed.get(&*sid.0).cloned().unwrap_or_default(),
+            s.wari_mcp.get(&*sid.0).cloned(),
         )
     };
     let input: String = req
@@ -235,9 +254,23 @@ async fn run_prompt(
         })
         .collect::<Vec<_>>()
         .join("\n");
+    // Las instrucciones de WARI llegan delante del primer mensaje (el eco
+    // no admite prompt de sistema): se apartan del comando.
+    let (preamble, input) = match input.split_once(PREAMBLE_END) {
+        Some((p, rest)) => (Some(p.to_string()), rest.to_string()),
+        None => (None, input),
+    };
     let mut words = input.trim().splitn(3, ' ');
     match (words.next().unwrap_or(""), words.next(), words.next()) {
         ("ping", ..) => text(cx, &sid, "pong"),
+        ("instrucciones", ..) => text(
+            cx,
+            &sid,
+            match preamble {
+                Some(p) => format!("instrucciones: {p}"),
+                None => "instrucciones: ninguna".to_string(),
+            },
+        ),
         ("/uso", ..) => text(cx, &sid, format!("uso: 42% (velocidad: {speed})")),
         ("write", Some(path), body) => {
             let msg = write(cx, &sid, cwd.join(path), path, body.unwrap_or("")).await;
@@ -386,7 +419,211 @@ async fn run_prompt(
             );
             text(cx, &sid, "tokens");
         }
+        ("ask", ..) => {
+            let trimmed = input.trim();
+            let rest = trimmed.strip_prefix("ask").unwrap_or("");
+            tokio::select! {
+                () = run_ask(cx, &sid, &cwd, wari_mcp.as_ref(), rest) => {}
+                _ = cancel.notified() => return StopReason::Cancelled,
+            }
+        }
         _ => text(cx, &sid, format!("eco: {}", input.trim())),
     }
     StopReason::EndTurn
+}
+
+fn split_word(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    Some((&s[..end], s[end..].trim_start()))
+}
+
+async fn run_ask(
+    cx: &ConnectionTo<Client>,
+    sid: &SessionId,
+    cwd: &std::path::Path,
+    wari_mcp: Option<&McpServerStdio>,
+    rest: &str,
+) {
+    let Some(srv) = wari_mcp else {
+        text(cx, sid, "sin servidor wari");
+        return;
+    };
+    let Some((first, after_first)) = split_word(rest) else {
+        text(cx, sid, "error de ask: faltan argumentos");
+        return;
+    };
+    let (write_path, agent, message) = if first == "--escribe" {
+        let Some((path, after_path)) = split_word(after_first) else {
+            text(cx, sid, "error de ask: falta la ruta de --escribe");
+            return;
+        };
+        let Some((agent, msg)) = split_word(after_path) else {
+            text(cx, sid, "error de ask: falta el agente");
+            return;
+        };
+        (Some(path), agent, msg)
+    } else {
+        (None, first, after_first)
+    };
+
+    if let Some(path) = write_path {
+        let msg = write(cx, sid, cwd.join(path), path, "del padre").await;
+        text(cx, sid, format!("{msg}\n"));
+    }
+
+    let reply = call_wari_ask(srv, agent, message).await;
+    text(cx, sid, reply);
+}
+
+async fn call_wari_ask(srv: &McpServerStdio, agent: &str, message: &str) -> String {
+    let mut cmd = tokio::process::Command::new(&srv.command);
+    cmd.args(&srv.args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true);
+    for var in &srv.env {
+        cmd.env(&var.name, &var.value);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return format!("error de ask: {e}"),
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        return "error de ask: sin stdin".to_string();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return "error de ask: sin stdout".to_string();
+    };
+    let mut reader = BufReader::new(stdout);
+
+    let init = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "wari-echo",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    });
+    if let Err(e) = send_mcp_line(&mut stdin, &init).await {
+        return format!("error de ask: {e}");
+    }
+    match recv_mcp_response(&mut reader, 1).await {
+        Ok(resp) => {
+            if let Some(err) = mcp_rpc_error(&resp) {
+                return format!("error de ask: {err}");
+            }
+        }
+        Err(e) => return format!("error de ask: {e}"),
+    }
+
+    let initialized = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+    });
+    if let Err(e) = send_mcp_line(&mut stdin, &initialized).await {
+        return format!("error de ask: {e}");
+    }
+
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "ask",
+            "arguments": {
+                "agent": agent,
+                "message": message,
+            }
+        }
+    });
+    if let Err(e) = send_mcp_line(&mut stdin, &call).await {
+        return format!("error de ask: {e}");
+    }
+
+    let resp = match recv_mcp_response(&mut reader, 2).await {
+        Ok(r) => r,
+        Err(e) => return format!("error de ask: {e}"),
+    };
+    drop(stdin);
+
+    if let Some(err) = mcp_rpc_error(&resp) {
+        return format!("error de ask: {err}");
+    }
+
+    let result = &resp["result"];
+    let text = result
+        .get("content")
+        .and_then(|c| c.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let is_error = result
+        .get("isError")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    if is_error {
+        format!("error de ask: {text}")
+    } else {
+        format!("respuesta de {agent}: {text}")
+    }
+}
+
+async fn send_mcp_line<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
+    msg: &serde_json::Value,
+) -> std::io::Result<()> {
+    let mut s = serde_json::to_string(msg).map_err(std::io::Error::other)?;
+    s.push('\n');
+    w.write_all(s.as_bytes()).await?;
+    w.flush().await
+}
+
+async fn recv_mcp_response<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    expected_id: i64,
+) -> Result<serde_json::Value, String> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("conexión MCP cerrada".to_string());
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(line.trim_end()).map_err(|e| e.to_string())?;
+        if v.get("id").and_then(|id| id.as_i64()) == Some(expected_id) {
+            return Ok(v);
+        }
+    }
+}
+
+fn mcp_rpc_error(resp: &serde_json::Value) -> Option<String> {
+    let err = resp.get("error")?;
+    if err.is_null() {
+        return None;
+    }
+    Some(
+        err.get("message")
+            .and_then(|m| m.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| err.to_string()),
+    )
 }

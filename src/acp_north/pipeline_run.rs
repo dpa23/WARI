@@ -91,7 +91,9 @@ impl North {
             if !self.activate(key, id) {
                 let _ = self.handle.cancel(id).await;
             }
-            let out = self.stream(cx, sid, &mut rx, id, &step.agent).await;
+            let out = self
+                .stream(cx, sid, &mut rx, id, &step.agent, &super::Sink::Chat)
+                .await;
             self.deactivate(key);
             // Cada paso es un agente propio: su contexto no se reutiliza. Parado,
             // su diff y su revert siguen disponibles.

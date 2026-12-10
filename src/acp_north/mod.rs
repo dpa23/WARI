@@ -5,6 +5,7 @@
 pub mod commands;
 pub mod echo;
 mod pipeline_run;
+mod talk;
 mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -15,9 +16,9 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource,
-    Implementation, InitializeRequest, InitializeResponse, McpServer, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    EnvVariable, Implementation, InitializeRequest, InitializeResponse, McpServer, McpServerStdio,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
     SetSessionModeResponse, StopReason, TextContent, ToolCall, ToolCallId, ToolCallStatus,
@@ -30,10 +31,12 @@ use crate::acp_south::harness::Hub;
 use crate::acp_south::registry::Registry;
 use crate::acp_south::{PermissionPolicy, SessionSetup, SouthLauncher};
 use crate::config::{Config, Permissions};
+use crate::mcp::server::Server;
 use crate::orch::{
     AgentId, AgentState, BoxFuture, Handle, LoopLimits, OrchError, Snapshot, Supervisor,
     SupervisorConfig, TurnEnd, TurnEvent, Update,
 };
+use talk::{Caller, Sink, Talk};
 use view::{AGENT_OPTION, Current};
 
 /// Cuánto debe durar una pausa para preguntar en Zed (si el turno acaba
@@ -62,6 +65,8 @@ struct Sess {
     mcp: Vec<McpServer>,
     /// Agente cuyo turno sigue el chat: a él va `session/cancel`.
     active: Option<AgentId>,
+    /// Encargados en vuelo (`ask`): `session/cancel` los cancela también.
+    asks: HashSet<AgentId>,
     /// Hay un turno de chat en curso (`@agente` o pipeline).
     busy: bool,
     /// Zed canceló el turno en curso, quizá antes de que el agente tuviera id.
@@ -117,6 +122,8 @@ pub struct North {
     ensuring: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<State>>,
     conn: Arc<OnceLock<ConnectionTo<Client>>>,
+    /// Servidor MCP que reciben los hijos (`ask`, `agents`).
+    mcp: Arc<OnceLock<Arc<Server<Talk>>>>,
 }
 
 impl North {
@@ -148,24 +155,67 @@ impl North {
         );
         let hub: Arc<Hub> = Arc::default();
         let setup_state = state.clone();
+        let mcp: Arc<OnceLock<Arc<Server<Talk>>>> = Arc::default();
+        let setup_mcp = mcp.clone();
+        // `wari mcp` (el puente) es este mismo ejecutable.
+        let exe = std::env::current_exe().ok();
+        let lead = view::pick_lead(&installed, config.default_agent.as_deref());
+        let lead_text = lead.as_deref().and_then(|l| {
+            let agents: Vec<(String, String)> = installed
+                .iter()
+                .map(|p| {
+                    let d = config
+                        .agents
+                        .get(p)
+                        .and_then(|a| a.description.clone())
+                        .unwrap_or_else(|| view::describe(p).to_string());
+                    (p.clone(), d)
+                })
+                .collect();
+            talk::lead_instructions(l, &agents)
+        });
         let launcher = Arc::new(SouthLauncher {
             registry: (*registry).clone(),
             guard,
             cwd: root.clone(),
             permissions: policy,
             hub: hub.clone(),
-            setup: Some(Arc::new(move |_id, spec| {
-                // Los servidores MCP de la sesión de Zed que lanzó al agente.
+            setup: Some(Arc::new(move |id, spec| {
                 let st = setup_state.lock().unwrap_or_else(|e| e.into_inner());
-                let mcp = st
-                    .routes
-                    .get(&spec.name)
-                    .and_then(|key| st.sessions.get(key))
-                    .map(|s| s.mcp.clone())
-                    .unwrap_or_default();
+                let key = st.routes.get(&spec.name).cloned();
+                let sess = key.as_ref().and_then(|k| st.sessions.get(k));
+                // Los servidores MCP de la sesión de Zed que lanzó al agente.
+                let mut mcp_servers = sess.map(|s| s.mcp.clone()).unwrap_or_default();
+                // El principal del modo auto sabe que puede repartir.
+                let instructions = match sess {
+                    Some(s)
+                        if matches!(s.current, Current::Auto)
+                            && lead.as_deref() == Some(spec.profile.as_str()) =>
+                    {
+                        lead_text.clone()
+                    }
+                    _ => None,
+                };
+                drop(st);
+                // Y el de WARI, con un token que dice quién llama.
+                if let (Some(server), Some(exe), Some(key)) = (setup_mcp.get(), &exe, key) {
+                    let token = server.register(Caller {
+                        id,
+                        profile: spec.profile.clone(),
+                        key,
+                    });
+                    mcp_servers.push(McpServer::Stdio(
+                        McpServerStdio::new("wari", exe.clone())
+                            .args(vec!["mcp".to_string()])
+                            .env(vec![
+                                EnvVariable::new(crate::mcp::ADDR_ENV, server.addr().to_string()),
+                                EnvVariable::new(crate::mcp::TOKEN_ENV, token),
+                            ]),
+                    ));
+                }
                 SessionSetup {
-                    mcp_servers: mcp,
-                    instructions: None,
+                    mcp_servers,
+                    instructions,
                 }
             })),
         });
@@ -178,7 +228,7 @@ impl North {
             },
             launcher,
         );
-        North {
+        let north = North {
             handle,
             root: project,
             config: Arc::new(config),
@@ -188,7 +238,15 @@ impl North {
             ensuring: Arc::default(),
             state,
             conn,
+            mcp,
+        };
+        match Server::bind(Arc::new(Talk(north.clone()))) {
+            Ok(server) => {
+                let _ = north.mcp.set(server);
+            }
+            Err(e) => eprintln!("wari: los agentes no podrán hablarse (servidor MCP): {e}"),
         }
+        north
     }
 
     pub fn handle(&self) -> &Handle {
@@ -357,20 +415,21 @@ impl North {
             )
             .on_receive_notification(
                 async move |n: CancelNotification, _cx| {
-                    let active = {
+                    let (active, asks) = {
                         let mut st = n_cancel.state.lock().expect("estado");
                         match st.sessions.get_mut(&*n.session_id.0) {
                             Some(s) if s.busy => {
                                 s.cancelled = true;
                                 s.cancel.notify_waiters();
-                                s.active
+                                (s.active, s.asks.iter().copied().collect::<Vec<_>>())
                             }
-                            _ => None,
+                            _ => (None, Vec::new()),
                         }
                     };
-                    if let Some(id) = active {
-                        // Sin esperar: el bucle de despacho no se detiene si el
-                        // supervisor está ocupado, y el orden se conserva.
+                    // Sin esperar: el bucle de despacho no se detiene si el
+                    // supervisor está ocupado, y el orden se conserva. Los
+                    // encargados en vuelo caen con el árbol.
+                    for id in active.into_iter().chain(asks) {
                         n_cancel.handle.cancel_now(id);
                     }
                     Ok(())
@@ -631,7 +690,9 @@ impl North {
         if !self.activate(key, id) {
             let _ = self.handle.cancel(id).await;
         }
-        let out = self.stream(cx, sid, &mut rx, id, &profile).await;
+        let out = self
+            .stream(cx, sid, &mut rx, id, &profile, &Sink::Chat)
+            .await;
         self.deactivate(key);
         if self.cancelled(key) {
             StopReason::Cancelled
@@ -719,8 +780,10 @@ impl North {
         rx: &mut tokio::sync::broadcast::Receiver<Update>,
         id: AgentId,
         name: &str,
+        sink: &Sink,
     ) -> Outcome {
         let mut started = false;
+        let mut last_card = tokio::time::Instant::now();
         let mut saw_running = false;
         // Se mostró una pausa que aún no terminó.
         let mut paused = false;
@@ -811,12 +874,22 @@ impl North {
             match u {
                 Update::Event { id: i, event } if i == id => match event {
                     TurnEvent::Text(t) => {
-                        if !started {
-                            started = true;
-                            send_text(cx, sid, format!("**@{name}** "));
-                        }
                         text.push_str(&t);
-                        send_text(cx, sid, t);
+                        match sink {
+                            Sink::Chat => {
+                                if !started {
+                                    started = true;
+                                    send_text(cx, sid, format!("**@{name}** "));
+                                }
+                                send_text(cx, sid, t);
+                            }
+                            Sink::Card { call, ask } => {
+                                if last_card.elapsed() >= talk::CARD_EVERY {
+                                    last_card = tokio::time::Instant::now();
+                                    talk::card_progress(cx, sid, call, ask, &text);
+                                }
+                            }
+                        }
                     }
                     TurnEvent::Thought(t) => send_chunk(
                         cx,
