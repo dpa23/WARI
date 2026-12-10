@@ -301,9 +301,18 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Perfiles integrados más los de la configuración.
+    /// Perfiles integrados, agentes ACP descargados por Zed y los de la configuración.
     pub fn registry(&self) -> Registry {
+        self.registry_with_zed(crate::acp_south::registry::zed_registry_dir().as_deref())
+    }
+
+    /// Como [`registry`](Self::registry), indicando explícitamente el directorio
+    /// del registro externo de Zed (`None` lo omite).
+    pub fn registry_with_zed(&self, zed_dir: Option<&Path>) -> Registry {
         let mut r = Registry::builtin();
+        if let Some(dir) = zed_dir {
+            r.merge_zed_dir(dir);
+        }
         for (name, a) in &self.agents {
             r.insert(Profile {
                 name: name.clone(),
@@ -340,7 +349,7 @@ mod tests {
         assert_eq!(c.max_active, 1);
         assert_eq!(c.permissions, Permissions::Deny);
         assert_eq!(c.budget.budget().max_active, Some(Duration::from_secs(60)));
-        let r = c.registry();
+        let r = c.registry_with_zed(None);
         assert_eq!(r.get("mio").unwrap().args, ["--acp"]);
         assert!(r.get("opencode").is_some());
     }
@@ -396,7 +405,7 @@ mod tests {
         assert_eq!(c.permissions, Permissions::Forward);
         assert_eq!(c.budget.max_turns, Some(10), "no amplía tope del usuario");
         assert_eq!(c.budget.max_seconds, Some(30), "sí añade tope más estricto");
-        let reg = c.registry();
+        let reg = c.registry_with_zed(None);
         assert_eq!(reg.get("opencode").unwrap().program, "opencode");
         assert!(reg.get("malo").is_none());
         assert_eq!(reg.get("mio").unwrap().program, "seguro");
@@ -421,6 +430,60 @@ mod tests {
         let c3 = Config::load_with_user(&d, Some(&user_file)).unwrap();
         assert!(!c3.snapshots);
         assert!(c3.warnings.is_empty(), "{:?}", c3.warnings);
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn config_usuario_prevalece_sobre_registro_zed() {
+        let d = std::env::temp_dir().join(format!("wari-cfg-zed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = d.join("cursor/v_1.0.0_a/cursor-agent");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+        }
+        let plat = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            "linux-x86_64"
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "linux-aarch64"
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "darwin-aarch64"
+        } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            "darwin-x86_64"
+        } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+            "windows-aarch64"
+        } else {
+            "windows-x86_64"
+        };
+        let reg_json = serde_json::json!({
+            "agents": [{
+                "id": "cursor",
+                "version": "1.0.0",
+                "distribution": { "binary": { plat: { "cmd": "./cursor-agent", "args": ["acp"] } } }
+            }]
+        });
+        std::fs::write(d.join("registry.json"), reg_json.to_string()).unwrap();
+
+        let base = Config::default();
+        let reg = base.registry_with_zed(Some(&d));
+        assert_eq!(
+            reg.get("cursor").unwrap().program,
+            bin.display().to_string()
+        );
+
+        let custom: Config = serde_json::from_str(
+            r#"{"agents":{"cursor":{"command":"/mi/cursor","args":["--x"]}}}"#,
+        )
+        .unwrap();
+        let reg2 = custom.registry_with_zed(Some(&d));
+        assert_eq!(reg2.get("cursor").unwrap().program, "/mi/cursor");
+        assert_eq!(reg2.get("cursor").unwrap().args, ["--x"]);
         std::fs::remove_dir_all(d).ok();
     }
 }
