@@ -51,6 +51,10 @@ enum Cmd {
         prompt: String,
         reply: Reply<AgentId>,
     },
+    Start {
+        spec: AgentSpec,
+        reply: Reply<AgentId>,
+    },
     Prompt {
         id: AgentId,
         text: String,
@@ -175,6 +179,12 @@ impl Handle {
             reply,
         })
         .await
+    }
+    /// Registra un agente y lo lanza sin turno: queda en reposo, sin cupo,
+    /// con su sesión abierta. El primer [`prompt`](Self::prompt) aprovecha
+    /// ese lanzamiento aunque aún no haya terminado.
+    pub async fn start(&self, spec: AgentSpec) -> Result<AgentId, OrchError> {
+        self.call(|reply| Cmd::Start { spec, reply }).await
     }
     /// Otro turno para un agente en reposo.
     pub async fn prompt(&self, id: AgentId, text: impl Into<String>) -> Result<(), OrchError> {
@@ -525,6 +535,9 @@ impl State {
             } => {
                 let _ = reply.send(self.submit(spec, prompt));
             }
+            Cmd::Start { spec, reply } => {
+                let _ = reply.send(self.start(spec));
+            }
             Cmd::Prompt { id, text, reply } => {
                 let _ = reply.send(self.prompt(id, text));
             }
@@ -600,10 +613,32 @@ impl State {
         }
     }
 
-    fn submit(&mut self, mut spec: AgentSpec, prompt: String) -> Result<AgentId, OrchError> {
+    fn submit(&mut self, spec: AgentSpec, prompt: String) -> Result<AgentId, OrchError> {
         if self.closing {
             return Err(OrchError::Closed);
         }
+        let id = self.register(spec, VecDeque::from([prompt]), AgentState::Queued);
+        self.queue.push_back(id);
+        self.pump();
+        Ok(id)
+    }
+
+    fn start(&mut self, spec: AgentSpec) -> Result<AgentId, OrchError> {
+        if self.closing {
+            return Err(OrchError::Closed);
+        }
+        let id = self.register(spec, VecDeque::new(), AgentState::Idle);
+        self.launch(id);
+        Ok(id)
+    }
+
+    /// Da de alta un agente con sus turnos pendientes.
+    fn register(
+        &mut self,
+        mut spec: AgentSpec,
+        pending: VecDeque<String>,
+        state: AgentState,
+    ) -> AgentId {
         // Propiedad y checkpoints van por nombre: dos agentes no lo comparten.
         let base = spec.name.clone();
         let mut k = 2;
@@ -616,10 +651,10 @@ impl State {
         let agent = Agent {
             detector: LoopDetector::new(self.config.loops),
             spec,
-            state: AgentState::Queued,
+            state,
             driver: None,
             usage: Usage::default(),
-            pending: VecDeque::from([prompt]),
+            pending,
             seq: 0,
             running_since: None,
             slot: false,
@@ -637,13 +672,31 @@ impl State {
             last_end: None,
         };
         self.agents.insert(id, agent);
-        self.emit(Update::State {
+        self.emit(Update::State { id, state });
+        id
+    }
+
+    /// Lanza el proceso del agente, con cupo o sin él (`start`); el
+    /// resultado llega como `Cmd::Launched`.
+    fn launch(&mut self, id: AgentId) {
+        let Some(a) = self.agents.get_mut(&id) else {
+            return;
+        };
+        let fut = self.launcher.launch(
             id,
-            state: AgentState::Queued,
-        });
-        self.queue.push_back(id);
-        self.pump();
-        Ok(id)
+            &a.spec,
+            Gate {
+                id,
+                tx: self.tx.clone(),
+            },
+        );
+        let tx = self.tx.clone();
+        a.launch_seq += 1;
+        let launch = a.launch_seq;
+        a.launch = Some(tokio::spawn(async move {
+            let result = fut.await;
+            let _ = tx.send(Cmd::Launched { id, launch, result });
+        }));
     }
 
     fn prompt(&mut self, id: AgentId, text: String) -> Result<(), OrchError> {
@@ -680,7 +733,9 @@ impl State {
                 continue;
             }
             if a.launch.is_some() {
-                // Ya tiene cupo y su lanzamiento arrancará el turno pendiente.
+                // Se está lanzando: al terminar arrancará el turno pendiente con
+                // este cupo (uno de `start` se lanzó sin él).
+                a.slot = true;
                 continue;
             }
             if let Some(e) = a.usage.exceeded(&a.spec.budget) {
@@ -701,23 +756,7 @@ impl State {
                 Some(d) => {
                     self.start_turn(id, d);
                 }
-                None => {
-                    let fut = self.launcher.launch(
-                        id,
-                        &a.spec,
-                        Gate {
-                            id,
-                            tx: self.tx.clone(),
-                        },
-                    );
-                    let tx = self.tx.clone();
-                    a.launch_seq += 1;
-                    let launch = a.launch_seq;
-                    a.launch = Some(tokio::spawn(async move {
-                        let result = fut.await;
-                        let _ = tx.send(Cmd::Launched { id, launch, result });
-                    }));
-                }
+                None => self.launch(id),
             }
         }
     }
@@ -740,7 +779,9 @@ impl State {
         match result {
             Ok(d) => {
                 a.driver = Some(d.clone());
-                if !self.start_turn(id, d) {
+                // Sin cupo (lanzado con `start`) queda en reposo, o en la cola
+                // si ya le llegó un turno: `pump` lo arrancará.
+                if a.slot && !self.start_turn(id, d) {
                     self.pump();
                 }
             }

@@ -1103,3 +1103,58 @@ async fn un_choque_avisa_una_vez_por_archivo_y_turno() {
     h.shutdown().await;
     std::fs::remove_dir_all(dir).ok();
 }
+
+#[tokio::test]
+async fn arrancar_sin_turno_no_ocupa_cupo() {
+    let (h, l) = sup(vec![], 1);
+    let a = h.start(spec("a")).await.unwrap();
+    assert_eq!(state_of(&h, a).await, AgentState::Idle);
+    // El cupo sigue libre: otro agente corre ya.
+    let b = h.submit(spec("b"), "x").await.unwrap();
+    until(&h, b, AgentState::Running).await;
+    // El primer turno de `a` espera al cupo y reutiliza su lanzamiento.
+    h.prompt(a, "x").await.unwrap();
+    assert_eq!(state_of(&h, a).await, AgentState::Queued);
+    let b_probe = l.probes.lock().unwrap().len() - 1;
+    l.probes.lock().unwrap()[b_probe].release.notify_one();
+    until(&h, a, AgentState::Running).await;
+    assert_eq!(l.probes.lock().unwrap().len(), 2, "a se lanzó una sola vez");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn el_primer_turno_aprovecha_el_lanzamiento_en_curso() {
+    let hold = Arc::new(Notify::new());
+    let (h, l) = sup_with(vec![], 1, Some(hold.clone()));
+    let a = h.start(spec("a")).await.unwrap();
+    h.prompt(a, "x").await.unwrap();
+    // Toma el cupo mientras se lanza; otro agente espera.
+    let b = h.submit(spec("b"), "x").await.unwrap();
+    assert_eq!(state_of(&h, b).await, AgentState::Queued);
+    hold.notify_one();
+    until(&h, a, AgentState::Running).await;
+    assert_eq!(l.probes.lock().unwrap().len(), 1, "un solo lanzamiento");
+    prompted(&l, 0, 1).await;
+    assert_eq!(state_of(&h, b).await, AgentState::Queued);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn un_lanzamiento_sin_cupo_no_arranca_su_turno_al_terminar() {
+    let hold = Arc::new(Notify::new());
+    let (h, l) = sup_with(vec![], 1, Some(hold.clone()));
+    let a = h.start(spec("a")).await.unwrap();
+    let b = h.submit(spec("b"), "x").await.unwrap();
+    // `a` recibe su turno sin cupo (lo tiene `b`) mientras se lanza.
+    h.prompt(a, "x").await.unwrap();
+    hold.notify_one();
+    hold.notify_one();
+    until(&h, b, AgentState::Running).await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(state_of(&h, a).await, AgentState::Queued);
+    assert_eq!(l.probes.lock().unwrap()[0].turns.load(Ordering::SeqCst), 0);
+    h.shutdown().await;
+}
