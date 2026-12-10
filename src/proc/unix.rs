@@ -741,7 +741,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn cancelled_kill_still_terminates_a_paused_group() {
-        let mut spec = sh("trap '' TERM; echo ready; while :; do sleep 1; done");
+        // Sin un bucle de `sleep` en primer plano: dash (el `sh` de Ubuntu)
+        // los lanza con vfork, y un SIGSTOP antes del exec deja al hijo
+        // detenido y al padre en D esperándolo, nunca en T. Lo de segundo
+        // plano va con fork, y `wait` es interno.
+        let mut spec = sh("trap '' TERM; sleep 300 & echo ready; wait");
         spec.kill_grace = Duration::from_millis(400);
         let mut p = Process::spawn(spec).unwrap();
         let mut out = BufReader::new(p.take_stdout().unwrap());
