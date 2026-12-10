@@ -22,12 +22,36 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        Some("mcp") => {
+            // stdout es el canal MCP: nada más puede escribirse ahí.
+            let addr = std::env::var(wari::mcp::ADDR_ENV)
+                .ok()
+                .filter(|v| !v.is_empty());
+            let token = std::env::var(wari::mcp::TOKEN_ENV)
+                .ok()
+                .filter(|v| !v.is_empty());
+            let (Some(addr), Some(token)) = (addr, token) else {
+                eprintln!(
+                    "wari mcp: faltan {} o {}",
+                    wari::mcp::ADDR_ENV,
+                    wari::mcp::TOKEN_ENV
+                );
+                return ExitCode::from(2);
+            };
+            match wari::mcp::bridge::run(&addr, &token).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("wari mcp: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("--version") | Some("-V") => {
             println!("wari {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("uso: wari acp [--echo] | wari --version");
+            eprintln!("uso: wari acp [--echo] | wari mcp | wari --version");
             ExitCode::from(2)
         }
     }
