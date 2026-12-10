@@ -76,9 +76,9 @@ Tras probar R0–R7, el autor pidió el harness entero de cada agente (comandos 
   - Al abrirla se lanza el actual para conocer sus comandos y opciones.
   - El registro de perfiles se calcula una vez.
 - **Norte, opciones (en orden):**
-  - Primero «Agente» de WARI (`wari.agent`, categoría `model`): Auto y cada agente instalado.
-  - Después, las del agente actual tal cual; su `model` pasa a `model_config`.
-  - Los `modes` del actual se pasan para clientes antiguos.
+  - Primero «Agente» de WARI (`wari.agent`, categoría `mode`): Auto y cada agente instalado.
+  - Después, las del agente actual tal cual (modelo, esfuerzo, velocidad, su propio modo…).
+  - Los `modes` de la sesión son los mismos agentes, para clientes sin opciones de sesión.
   - Cada cambio del hijo llega a Zed como `config_option_update`, con la lista completa.
 - **Norte, comandos anunciados:** `/wari`, un `/<perfil>` por agente instalado y los del agente actual.
 - **Norte, enrutado:**

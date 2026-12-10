@@ -296,6 +296,17 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
   - `session/cancel` despierta un gate pendiente.
 - **Registro en Zed.** `agent_servers` con `"type": "custom"`, ruta absoluta del binario y `"args": ["acp"]`. Un proceso supervisa una sola carpeta: la de su lanzamiento, que Zed hace en la raíz del proyecto. Si `session/new` trae otro `cwd` (por ejemplo, otra raíz de una ventana con varias), se avisa en el primer mensaje de esa sesión, en vez de abrir un supervisor por carpeta. El binario de Rust se instala en `~/.cargo/bin/wari` y el `wari` en Go de `~/.local/bin` sigue siendo el primero en el PATH.
 
+## 2026-12-10 · R8: el harness de cada agente
+El autor probó R0–R7 en Zed: un supervisor con `@` manual no era lo que buscaba. Pidió el harness entero de cada agente (`@claude /usage`, sus herramientas y opciones), que los agentes se hablen por debajo y un modo auto (R8–R10 en `docs/PLAN-RUST.md`).
+- **Canal lateral `acp_south::harness::Hub`.** Comandos, opciones de sesión, modos y capacidades de cada hijo son cosas de ACP; `orch` no las conoce (no sabe de ACP). El `Hub` lo comparten el lanzador y el norte, con un `Mutex` que nunca cruza un `.await`, y avisa de cada cambio por `broadcast`. Las órdenes `set_config_option`/`set_mode` viajan por el mismo canal que los prompts del hijo, así que el bucle de su sesión las atiende también dentro de un turno.
+- **Selector «Agente» con categoría `mode`.** Va primero y Zed lo muestra donde muestra el modo. Así un agente no puede taparlo con su propia opción de modo: según la especificación, a igual categoría gana la primera. Las opciones del hijo pasan tal cual, sin renombrar categorías. Los `modes` de la sesión repiten el selector para clientes que no leen opciones. Zed ignora `modes` si lee opciones.
+- **Comandos `/` en vez de `@`.** El menú de menciones de Zed convierte `@claude` en un enlace a `CLAUDE.md`. Se anuncia un `/<perfil>` por agente instalado. `@perfil` sigue valiendo si llega como texto. Un `@x` que no es un agente instalado es texto para el agente actual (una ruta, un correo): antes lanzaba un error. Las menciones de archivo (`resource_link`) llegan al hijo como enlace Markdown.
+- **El agente actual se lanza al abrir la sesión** (`Handle::start`: sin turno ni cupo), para conocer sus comandos y opciones antes del primer mensaje. Su primer turno aprovecha ese lanzamiento.
+- **Registro de agentes de Zed** (`~/.local/share/zed/external_agents/registry`). Se usan los agentes que Zed ya descargó, como claude-agent-acp, que no está en el PATH. `WARI_ZED_REGISTRY` fija otra carpeta o, vacía, ninguna; las pruebas la vacían para no lanzar agentes reales de la máquina.
+- **Servidores MCP de la sesión.** Los que Zed pasa en `session/new` llegan a cada hijo. Los `http`/`sse` se quitan si el hijo no los admite; `stdio` lo admiten todos.
+- **Instrucciones.** Van como `systemPrompt` (modo `append`) si el hijo lo admite (claude-agent-acp). Si no, delante de su primer mensaje que no sea un comando `/`.
+- Probado con claude-agent-acp 0.116.0 real: `/claude /usage` devuelve su informe de uso a través de WARI.
+
 ## 2026-12-09 · Revisiones cruzadas y CI
 - Siete revisiones de agy (Gemini 4 en herdr; las seis primeras en modo plan). Cada hallazgo se verificó en el código antes de aplicarlo.
   - **Tercera ronda:** ruta degradada de `proc`, cancelación en gates y durante el lanzamiento, tokens por turno, carpetas nuevas en `fs/write_text_file`.
