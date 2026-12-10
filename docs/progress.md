@@ -3,7 +3,7 @@
 ## Fase actual: orquestador ACP en Rust (rama `rust-acp`)
 **R0–R7 del plan (`docs/PLAN-RUST.md`) terminadas**, con `scripts/check.sh` en verde y sin huérfanos (`scripts/orphans.sh` sobre el grupo de un opencode real tras editar y revertir: "sin procesos"). Pruebas: 103 de librería, 4 del guardián, 29 del supervisor, 9 de la cara sur con un agente de eco y 21 de extremo a extremo con `wari acp`.
 
-Pendiente del autor: probarlo en Zed (ya registrado), el push y con él la primera ejecución de la CI.
+La rama está en GitHub y la CI pasa en Linux, macOS y Windows (2026-12-10). Pendiente del autor: probarlo en Zed (ya registrado).
 
 ### R0 — Arranque
 - Crate `wari` (lib + bin, edición 2024, Rust ≥ 1.88), `scripts/check.sh` (fmt, clippy `-D warnings`, tests), CI en GitHub Actions (Linux, macOS; Windows solo compila).
