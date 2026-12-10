@@ -98,7 +98,11 @@ impl Registry {
 }
 
 /// Directorio donde Zed guarda sus agentes ACP externos descargados.
+/// `WARI_ZED_REGISTRY` lo sustituye; vacío, no se usa ninguno.
 pub fn zed_registry_dir() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os("WARI_ZED_REGISTRY") {
+        return (!v.is_empty()).then(|| PathBuf::from(v));
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {

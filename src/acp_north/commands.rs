@@ -1,9 +1,12 @@
 //! Parser de lo que el usuario escribe en el chat de Zed.
 //!
 //! - `/wari status`, `/wari pause N`, `/wari resume N`, `/wari stop N`,
-//!   `/wari agents`, `/wari help`
-//! - `@agente texto`: manda el texto a ese agente (lo crea si no existe)
-//! - cualquier otro texto va al último agente de la sesión.
+//!   `/wari agents`, `/wari use <agente|auto>`, `/wari help`…
+//! - `/agente texto` o `@agente texto`, con un agente instalado: manda el
+//!   texto a ese agente (lo crea si no existe). `@claude /usage` le pasa
+//!   el comando tal cual.
+//! - cualquier otro texto, comandos `/` incluidos, va al agente actual de la
+//!   sesión (el del selector «Agente»).
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -24,7 +27,10 @@ pub enum Command {
         name: Option<String>,
         input: String,
     },
-    /// Texto para un agente; `agent` vacío significa el último de la sesión.
+    /// `/wari use <agente|auto>`: a quién van los mensajes sin destino
+    /// (`None`: auto).
+    Use(Option<String>),
+    /// Texto para un agente; `agent` vacío significa el actual de la sesión.
     Route {
         agent: Option<String>,
         text: String,
@@ -41,7 +47,9 @@ impl Command {
     }
 }
 
-pub fn parse(input: &str) -> Command {
+/// `is_agent` dice si un nombre es un agente instalado: solo esos se
+/// enrutan con `/nombre` o `@nombre`.
+pub fn parse(input: &str, is_agent: impl Fn(&str) -> bool) -> Command {
     let s = input.trim();
     if let Some(rest) = strip_word(s, "/wari") {
         let rest = rest.trim();
@@ -74,6 +82,10 @@ pub fn parse(input: &str) -> Command {
         return match verb {
             "status" | "estado" => Command::Status,
             "agents" | "agentes" => Command::Agents,
+            "use" | "usa" => match it.next() {
+                None | Some("auto") => Command::Use(None),
+                Some(a) => Command::Use(Some(a.trim_start_matches('@').to_string())),
+            },
             "help" | "ayuda" => Command::Help,
             "pause" | "pausa" => num(&mut it).map_or_else(Command::Invalid, Command::Pause),
             "resume" | "reanuda" => num(&mut it).map_or_else(Command::Invalid, Command::Resume),
@@ -103,10 +115,10 @@ pub fn parse(input: &str) -> Command {
             other => Command::Invalid(format!("/wari {other}: no existe; prueba /wari help")),
         };
     }
-    if let Some(rest) = s.strip_prefix('@') {
+    if let Some(rest) = s.strip_prefix('@').or_else(|| s.strip_prefix('/')) {
         let (name, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let name = name.trim_end_matches([':', ',']);
-        if !name.is_empty() {
+        if !name.is_empty() && is_agent(name) {
             return Command::Route {
                 agent: Some(name.to_string()),
                 text: text.trim().to_string(),
@@ -133,7 +145,10 @@ fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
 }
 
 pub const HELP: &str = "WARI orquesta agentes ACP.\n\
-• `@agente texto`: habla con un agente (opencode, agy, claude, codex); sin `@` va al último.\n\
+• Sin destino, el mensaje va al agente del selector «Agente». En Auto (por omisión), el agente principal reparte el trabajo entre los demás.\n\
+• `/agente texto` o `@agente texto`: habla con ese agente (claude, agy, opencode…). `/claude /usage` le pasa su comando.\n\
+• `/usage`, `/model`… sin agente: van al agente actual; Zed los autocompleta.\n\
+• `/wari use <agente|auto>`: cambia el agente actual (también desde el selector).\n\
 • `/wari status`: estado, consumo y presupuesto de cada agente.\n\
 • `/wari pause N` · `/wari resume N` · `/wari stop N`: controla al agente N.\n\
 • `/wari diff N [turno]`: archivos que el agente N cambió (último turno por omisión).\n\
@@ -144,6 +159,10 @@ pub const HELP: &str = "WARI orquesta agentes ACP.\n\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(input: &str) -> Command {
+        super::parse(input, |n| ["claude", "agy", "opencode"].contains(&n))
+    }
 
     fn route(a: Option<&str>, t: &str) -> Command {
         Command::Route {
@@ -223,5 +242,25 @@ mod tests {
         assert_eq!(parse("hola"), route(None, "hola"));
         assert_eq!(parse("/warix"), route(None, "/warix"));
         assert_eq!(parse("@ suelto"), route(None, "@ suelto"));
+    }
+
+    #[test]
+    fn comandos_de_cada_agente() {
+        // Con agente: su comando llega tal cual.
+        assert_eq!(parse("@claude /usage"), route(Some("claude"), "/usage"));
+        assert_eq!(parse("/claude /usage"), route(Some("claude"), "/usage"));
+        assert_eq!(parse("/agy revisa src"), route(Some("agy"), "revisa src"));
+        // Sin agente: al actual.
+        assert_eq!(parse("/usage"), route(None, "/usage"));
+        assert_eq!(parse("/model sonnet"), route(None, "/model sonnet"));
+        // Un `@` que no es un agente instalado es texto (una ruta, un correo…).
+        assert_eq!(
+            parse("@src/main.rs explica"),
+            route(None, "@src/main.rs explica")
+        );
+        assert_eq!(parse("@codex hola"), route(None, "@codex hola"));
+        assert_eq!(parse("/wari use agy"), Command::Use(Some("agy".into())));
+        assert_eq!(parse("/wari use auto"), Command::Use(None));
+        assert_eq!(parse("/wari use"), Command::Use(None));
     }
 }

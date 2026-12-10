@@ -16,7 +16,11 @@
 //! - `spawn` → lanza un nieto `sleep 300` y dice su pid
 //! - `perm` → pide un permiso y cuenta qué contestó el cliente
 //! - `tokens <n>` → informa que el contexto creció en n tokens
+//! - `/uso` → su comando `/`: `uso: 42% (velocidad: <v>)`
 //! - otro → `eco: <texto>`
+//!
+//! Como un harness real, anuncia el comando `/uso`, una opción de sesión
+//! (`velocidad`: `normal` o `rapida`) y dos modos (`normal`, `plan`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -25,12 +29,15 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Diff, InitializeRequest,
-    InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptRequest, PromptResponse, ReadTextFileRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, UsageUpdate, WriteTextFileRequest,
+    AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification, ContentBlock,
+    ContentChunk, Diff, InitializeRequest, InitializeResponse, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
+    ReadTextFileRequest, RequestPermissionOutcome, RequestPermissionRequest, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
+    SessionMode, SessionModeState, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, TextContent,
+    ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
+    WriteTextFileRequest,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 use tokio::sync::Notify;
@@ -40,6 +47,24 @@ struct Shared {
     next: u32,
     cancels: HashMap<String, Arc<Notify>>,
     cwd: std::path::PathBuf,
+    /// Valor de la opción `velocidad` de cada sesión.
+    speed: HashMap<String, String>,
+}
+
+/// Las opciones de sesión del eco con su valor actual.
+fn options(speed: &str) -> Vec<SessionConfigOption> {
+    vec![
+        SessionConfigOption::select(
+            "velocidad",
+            "Velocidad",
+            speed.to_string(),
+            vec![
+                SessionConfigSelectOption::new("normal", "Normal"),
+                SessionConfigSelectOption::new("rapida", "Rápida"),
+            ],
+        )
+        .category(SessionConfigOptionCategory::Speed),
+    ]
 }
 
 fn say(cx: &ConnectionTo<Client>, sid: &SessionId, update: SessionUpdate) {
@@ -86,6 +111,7 @@ fn words_first(input: &str) -> &str {
 pub async fn serve(transport: impl ConnectTo<Agent>) -> agent_client_protocol::Result<()> {
     let shared = Arc::new(Mutex::new(Shared::default()));
     let (s_new, s_prompt, s_cancel) = (shared.clone(), shared.clone(), shared.clone());
+    let s_cfg = shared.clone();
     Agent
         .v1()
         .name("wari-echo")
@@ -99,13 +125,58 @@ pub async fn serve(transport: impl ConnectTo<Agent>) -> agent_client_protocol::R
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: NewSessionRequest, responder, _cx| {
-                let mut s = s_new.lock().expect("estado");
-                s.next += 1;
-                s.cwd = req.cwd;
-                let id = format!("echo-{}", s.next);
-                s.cancels.insert(id.clone(), Arc::new(Notify::new()));
-                responder.respond(NewSessionResponse::new(id))
+            async move |req: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
+                let id = {
+                    let mut s = s_new.lock().expect("estado");
+                    s.next += 1;
+                    s.cwd = req.cwd;
+                    let id = format!("echo-{}", s.next);
+                    s.cancels.insert(id.clone(), Arc::new(Notify::new()));
+                    s.speed.insert(id.clone(), "normal".into());
+                    id
+                };
+                let r = responder.respond(
+                    NewSessionResponse::new(id.clone())
+                        .config_options(options("normal"))
+                        .modes(SessionModeState::new(
+                            "normal",
+                            vec![
+                                SessionMode::new("normal", "Normal"),
+                                SessionMode::new("plan", "Plan"),
+                            ],
+                        )),
+                );
+                // Como claude-agent-acp: los comandos llegan tras la sesión.
+                say(
+                    &cx,
+                    &SessionId::from(id),
+                    SessionUpdate::AvailableCommandsUpdate(AvailableCommandsUpdate::new(vec![
+                        AvailableCommand::new("uso", "Uso y límites del eco"),
+                    ])),
+                );
+                r
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: SetSessionConfigOptionRequest, responder, _cx| {
+                let value = match (&*req.config_id.0, &req.value) {
+                    ("velocidad", SessionConfigOptionValue::ValueId { value })
+                        if ["normal", "rapida"].contains(&&*value.0) =>
+                    {
+                        value.0.to_string()
+                    }
+                    _ => {
+                        return responder
+                            .respond_with_error(agent_client_protocol::Error::invalid_params());
+                    }
+                };
+                s_cfg
+                    .lock()
+                    .expect("estado")
+                    .speed
+                    .insert(req.session_id.0.to_string(), value.clone());
+                responder.respond(SetSessionConfigOptionResponse::new(options(&value)))
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -144,11 +215,12 @@ async fn run_prompt(
     req: PromptRequest,
 ) -> StopReason {
     let sid = req.session_id.clone();
-    let (cancel, cwd) = {
+    let (cancel, cwd, speed) = {
         let s = shared.lock().expect("estado");
         (
             s.cancels.get(&*sid.0).cloned().unwrap_or_default(),
             s.cwd.clone(),
+            s.speed.get(&*sid.0).cloned().unwrap_or_default(),
         )
     };
     let input: String = req
@@ -166,6 +238,7 @@ async fn run_prompt(
     let mut words = input.trim().splitn(3, ' ');
     match (words.next().unwrap_or(""), words.next(), words.next()) {
         ("ping", ..) => text(cx, &sid, "pong"),
+        ("/uso", ..) => text(cx, &sid, format!("uso: 42% (velocidad: {speed})")),
         ("write", Some(path), body) => {
             let msg = write(cx, &sid, cwd.join(path), path, body.unwrap_or("")).await;
             text(cx, &sid, msg);

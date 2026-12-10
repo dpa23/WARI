@@ -8,7 +8,8 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     ContentBlock, ContentChunk, InitializeRequest, NewSessionRequest, PermissionOptionKind,
     PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, StopReason, TextContent,
+    ResourceLink, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
 };
 use agent_client_protocol::{ByteStreams, Client};
 use tokio::process::Command;
@@ -23,6 +24,8 @@ fn spawn_wari(dir: &std::path::Path) -> tokio::process::Child {
         .args(["acp"])
         .current_dir(dir)
         .env("WARI_CONFIG", user_cfg(dir))
+        // Sin los agentes que Zed descargó en esta máquina.
+        .env("WARI_ZED_REGISTRY", "")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
@@ -38,6 +41,8 @@ fn project(name: &str, permissions: &str) -> std::path::PathBuf {
     let d = d.canonicalize().unwrap();
     let cfg = serde_json::json!({
         "permissions": permissions,
+        // El principal del modo auto: nunca un agente real de la máquina.
+        "default_agent": "echo",
         "agents": { "echo": { "command": env!("CARGO_BIN_EXE_wari"), "args": ["acp", "--echo"] } }
     });
     std::fs::write(user_cfg(&d), cfg.to_string()).unwrap();
@@ -57,10 +62,27 @@ struct Transcript {
     permissions: Vec<String>,
 }
 
+/// `id=valor` de cada opción de sesión, en orden.
+fn option_values(opts: &[SessionConfigOption]) -> Vec<String> {
+    opts.iter()
+        .map(|o| match &o.kind {
+            SessionConfigKind::Select(s) => format!("{}={}", o.id.0, s.current_value.0),
+            SessionConfigKind::Boolean(b) => format!("{}={}", o.id.0, b.current_value),
+            _ => format!("{}=?", o.id.0),
+        })
+        .collect()
+}
+
 /// Lanza `wari acp`, hace los prompts y devuelve el texto de cada respuesta.
-/// El cliente aprueba los permisos con la opción `option`. Un prompt
-/// `!escribe <ruta> <texto>` no se envía: escribe el archivo como lo haría
-/// el autor.
+/// El cliente aprueba los permisos con la opción `option`. Prompts que no se
+/// envían tal cual:
+/// - `!escribe <ruta> <texto>`: escribe el archivo como lo haría el autor.
+/// - `!espera-comando <nombre>`: espera a que WARI anuncie ese comando `/`;
+///   su texto es la lista de comandos.
+/// - `!opcion <id> <valor>`: `session/set_config_option`; su texto es
+///   `opciones: id=valor, …` de la respuesta.
+/// - `!con-enlace <nombre> <uri> <texto>`: el texto y una mención de Zed
+///   (`resource_link`).
 async fn session(
     dir: &std::path::Path,
     prompts: &[&str],
@@ -109,6 +131,8 @@ async fn session_answers(
     let sink = chunks.clone();
     let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     let (calls_n, perms): (_, Arc<Mutex<Vec<String>>>) = (calls.clone(), Arc::default());
+    let commands: Arc<Mutex<Vec<String>>> = Arc::default();
+    let commands_n = commands.clone();
     let perms_n = perms.clone();
     let prompts: Vec<String> = prompts.iter().map(|s| s.to_string()).collect();
     let mut out = Transcript::default();
@@ -128,6 +152,13 @@ async fn session_answers(
                         }) => sink.lock().unwrap().push_str(&t.text),
                         SessionUpdate::ToolCall(tc) => {
                             calls_n.lock().unwrap().push(tc.tool_call_id.0.to_string())
+                        }
+                        SessionUpdate::AvailableCommandsUpdate(c) => {
+                            *commands_n.lock().unwrap() = c
+                                .available_commands
+                                .iter()
+                                .map(|c| c.name.clone())
+                                .collect();
                         }
                         _ => {}
                     }
@@ -182,11 +213,53 @@ async fn session_answers(
                             out_ref.stops.push(StopReason::EndTurn);
                             continue;
                         }
+                        if let Some(name) = p.strip_prefix("!espera-comando ") {
+                            for _ in 0..400 {
+                                if commands.lock().unwrap().iter().any(|c| c == name) {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                            out_ref.texts.push(commands.lock().unwrap().join(", "));
+                            out_ref.stops.push(StopReason::EndTurn);
+                            continue;
+                        }
+                        if let Some(rest) = p.strip_prefix("!opcion ") {
+                            let (id, value) = rest.split_once(' ').unwrap();
+                            let r = cx
+                                .send_request(SetSessionConfigOptionRequest::new(
+                                    s.session_id.clone(),
+                                    id.to_string(),
+                                    value,
+                                ))
+                                .block_task()
+                                .await;
+                            out_ref.texts.push(match r {
+                                Ok(r) => {
+                                    format!(
+                                        "opciones: {}",
+                                        option_values(&r.config_options).join(", ")
+                                    )
+                                }
+                                Err(e) => format!("error: {e}"),
+                            });
+                            out_ref.stops.push(StopReason::EndTurn);
+                            continue;
+                        }
+                        let blocks = match p.strip_prefix("!con-enlace ") {
+                            Some(rest) => {
+                                let mut it = rest.splitn(3, ' ');
+                                let (name, uri, text) =
+                                    (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+                                vec![
+                                    ContentBlock::Text(TextContent::new(format!("{text} "))),
+                                    ContentBlock::ResourceLink(ResourceLink::new(name, uri)),
+                                ]
+                            }
+                            None => vec![ContentBlock::Text(TextContent::new(p.clone()))],
+                        };
                         let r = cx
-                            .send_request(PromptRequest::new(
-                                s.session_id.clone(),
-                                vec![ContentBlock::Text(TextContent::new(p.clone()))],
-                            ))
+                            .send_request(PromptRequest::new(s.session_id.clone(), blocks))
                             .block_task()
                             .await?;
                         // las notificaciones llegan en orden antes de la respuesta
@@ -252,7 +325,8 @@ async fn comandos_de_control_y_errores_amables() {
     )
     .await;
     assert!(r[0].contains("/wari status"));
-    assert!(r[1].contains("No conozco a «nadie»"), "{:?}", r[1]);
+    // `@nadie` no es un agente instalado: es texto para el agente actual.
+    assert!(r[1].contains("eco: @nadie hola"), "{:?}", r[1]);
     assert!(r[2].contains("desconocido"), "{:?}", r[2]);
     assert!(r[3].contains("no existe"), "{:?}", r[3]);
 }
@@ -762,12 +836,102 @@ async fn config_del_proyecto_no_inyecta_agentes_ni_relaja_permisos() {
         PermissionOptionKind::RejectOnce,
     )
     .await;
-    // El primer mensaje avisa de ambos intentos ignorados y rechaza `intruso`.
+    // El primer mensaje avisa de ambos intentos ignorados. `@intruso` no es
+    // un agente instalado: es texto para el agente actual, y no se lanza.
     assert!(r[0].contains("se ignoró `permissions"), "{:?}", r[0]);
     assert!(r[0].contains("se ignoró `agents`"), "{:?}", r[0]);
-    assert!(r[0].contains("No conozco a «intruso»"), "{:?}", r[0]);
+    assert!(r[0].contains("eco: @intruso hola"), "{:?}", r[0]);
+    assert!(!r[0].contains("MALO"), "{:?}", r[0]);
     // `echo` sigue siendo el del usuario y `permissions` sigue en `forward`
     // (el cliente rechazó el permiso y el hijo recibió `no`).
     assert!(r[1].contains("permiso: no"), "{:?}", r[1]);
     assert!(!r[1].contains("PWN"), "{:?}", r[1]);
+}
+
+#[tokio::test]
+async fn el_harness_del_agente_llega_a_zed() {
+    let d = project("harness", "allow");
+    let r = session(
+        &d,
+        &[
+            "!espera-comando uso",
+            "/uso",
+            "@echo /uso",
+            "!opcion velocidad rapida",
+            "/uso",
+            "!con-enlace a.txt file:///tmp/a.txt lee",
+        ],
+        PermissionOptionKind::AllowOnce,
+    )
+    .await;
+    // Los comandos de WARI (uno por agente) y los del agente actual.
+    let cmds: Vec<&str> = r[0].split(", ").collect();
+    assert!(
+        cmds.contains(&"wari") && cmds.contains(&"echo"),
+        "{:?}",
+        r[0]
+    );
+    assert!(cmds.contains(&"uso"), "{:?}", r[0]);
+    // Un comando del agente llega tal cual, con y sin destino.
+    assert!(r[1].contains("uso: 42% (velocidad: normal)"), "{:?}", r[1]);
+    assert!(r[2].contains("uso: 42% (velocidad: normal)"), "{:?}", r[2]);
+    // Sus opciones se cambian desde Zed; el selector de WARI va primero.
+    assert_eq!(
+        r[3], "opciones: wari.agent=auto, velocidad=rapida",
+        "{:?}",
+        r[3]
+    );
+    assert!(r[4].contains("velocidad: rapida"), "{:?}", r[4]);
+    // Una mención de Zed llega como enlace.
+    assert!(
+        r[5].contains("eco: lee [a.txt](file:///tmp/a.txt)"),
+        "{:?}",
+        r[5]
+    );
+}
+
+#[tokio::test]
+async fn el_selector_cambia_de_agente_y_sus_opciones() {
+    let d = project("selector", "allow");
+    // Un segundo agente falso, con su propia sesión y opciones.
+    let cfg = serde_json::json!({
+        "permissions": "allow",
+        "default_agent": "echo",
+        "agents": {
+            "echo": { "command": env!("CARGO_BIN_EXE_wari"), "args": ["acp", "--echo"] },
+            "eco2": { "command": env!("CARGO_BIN_EXE_wari"), "args": ["acp", "--echo"] }
+        }
+    });
+    std::fs::write(user_cfg(&d), cfg.to_string()).unwrap();
+    let r = session(
+        &d,
+        &[
+            "!espera-comando uso",
+            "!opcion velocidad rapida",
+            "!opcion wari.agent eco2",
+            "/uso",
+            "!opcion wari.agent nadie",
+            "/wari use auto",
+            "/uso",
+        ],
+        PermissionOptionKind::AllowOnce,
+    )
+    .await;
+    assert_eq!(r[1], "opciones: wari.agent=auto, velocidad=rapida");
+    // Al elegir eco2 la respuesta ya lo refleja; sus opciones llegan cuando
+    // su sesión se abre.
+    assert!(r[2].starts_with("opciones: wari.agent=eco2"), "{:?}", r[2]);
+    assert!(
+        r[3].contains("**@eco2**") && r[3].contains("velocidad: normal"),
+        "{:?}",
+        r[3]
+    );
+    assert!(r[4].starts_with("error:"), "{:?}", r[4]);
+    assert!(r[5].contains("auto"), "{:?}", r[5]);
+    // De vuelta en auto, el principal (echo) conserva su opción.
+    assert!(
+        r[6].contains("**@echo**") && r[6].contains("velocidad: rapida"),
+        "{:?}",
+        r[6]
+    );
 }

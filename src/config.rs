@@ -57,6 +57,10 @@ pub struct AgentConfig {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Para qué sirve: lo leen el usuario (selector «Agente») y los demás
+    /// agentes cuando reparten trabajo.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// Cómo se resuelven los permisos de los agentes hijos.

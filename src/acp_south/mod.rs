@@ -6,6 +6,7 @@
 //! maneja sin conocer ACP.
 
 pub mod broker;
+pub mod harness;
 pub mod registry;
 
 use std::path::PathBuf;
@@ -13,28 +14,48 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest,
-    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionRequest, SessionNotification,
-    StopReason, TextContent, WriteTextFileRequest, WriteTextFileResponse,
+    CancelNotification, ContentBlock, InitializeRequest, McpCapabilities, McpServer,
+    NewSessionRequest, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
+    RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, SystemPrompt,
+    SystemPromptMode, TextContent, WriteTextFileRequest, WriteTextFileResponse,
 };
-use agent_client_protocol::{ByteStreams, Client};
+use agent_client_protocol::{Agent, ByteStreams, Client};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::orch::{AgentId, AgentSpec, BoxFuture, Driver, Gate, Launcher, TurnEnd, TurnEvent};
 use crate::proc::Process;
 pub use broker::PermissionPolicy;
+use harness::{Control, Hub};
 use registry::Registry;
 
-enum Order {
+pub(crate) enum Order {
     Prompt {
         text: String,
         events: mpsc::UnboundedSender<TurnEvent>,
         done: oneshot::Sender<TurnEnd>,
     },
     Cancel,
+    Control(Control),
 }
+
+/// Lo que recibe la sesión de un hijo al abrirse.
+#[derive(Debug, Clone, Default)]
+pub struct SessionSetup {
+    /// Servidores MCP para el agente. Los `http`/`sse` se quitan si no los
+    /// admite.
+    pub mcp_servers: Vec<McpServer>,
+    /// Instrucciones que se añaden a las del agente: como prompt de sistema
+    /// si lo admite (`sessionCapabilities.systemPrompt`); si no, delante de
+    /// su primer mensaje que no sea un comando `/`.
+    pub instructions: Option<String>,
+}
+
+/// Decide la [`SessionSetup`] de cada agente al lanzarlo.
+pub type SetupHook = Arc<dyn Fn(AgentId, &AgentSpec) -> SessionSetup + Send + Sync>;
 
 /// Agente hijo ACP controlado por el supervisor.
 pub struct AcpDriver {
@@ -108,6 +129,10 @@ pub struct SouthLauncher {
     pub guard: Option<PathBuf>,
     pub cwd: PathBuf,
     pub permissions: PermissionPolicy,
+    /// Harness de cada agente lanzado (comandos, opciones, modos).
+    pub hub: Arc<Hub>,
+    /// Servidores MCP e instrucciones de cada agente; `None`, ninguno.
+    pub setup: Option<SetupHook>,
 }
 
 impl Launcher for SouthLauncher {
@@ -121,6 +146,8 @@ impl Launcher for SouthLauncher {
         let cwd = self.cwd.clone();
         let permissions = self.permissions.clone();
         let guard = self.guard.clone();
+        let hub = self.hub.clone();
+        let setup = self.setup.as_ref().map(|f| f(id, spec)).unwrap_or_default();
         let profile_name = spec.profile.clone();
         let name = spec.name.clone();
         Box::pin(async move {
@@ -147,6 +174,9 @@ impl Launcher for SouthLauncher {
                 cwd,
                 gate,
                 permissions,
+                hub,
+                setup,
+                orders: orders.clone(),
             };
             tokio::spawn(run_session(ctx, pipes, rx, ready_tx));
             // Si este futuro se suelta (el supervisor abortó el lanzamiento),
@@ -211,6 +241,81 @@ struct SessionCtx {
     cwd: PathBuf,
     gate: Gate,
     permissions: PermissionPolicy,
+    hub: Arc<Hub>,
+    setup: SessionSetup,
+    /// Para que el hub le haga llegar peticiones de la cara norte.
+    orders: mpsc::UnboundedSender<Order>,
+}
+
+/// Los servidores MCP que el agente admite (stdio siempre).
+fn usable_mcp(servers: Vec<McpServer>, caps: &McpCapabilities) -> Vec<McpServer> {
+    servers
+        .into_iter()
+        .filter(|s| match s {
+            McpServer::Stdio(_) => true,
+            McpServer::Http(_) => caps.http,
+            McpServer::Sse(_) => caps.sse,
+            _ => false,
+        })
+        .collect()
+}
+
+/// Lleva al harness lo que el agente anuncia fuera de los turnos.
+fn note_harness(hub: &Hub, id: AgentId, u: &SessionUpdate) {
+    match u {
+        SessionUpdate::AvailableCommandsUpdate(c) => {
+            hub.update(id, |h| h.commands = c.available_commands.clone());
+        }
+        SessionUpdate::ConfigOptionUpdate(c) => {
+            hub.update(id, |h| h.config = c.config_options.clone());
+        }
+        SessionUpdate::CurrentModeUpdate(m) => hub.update(id, |h| {
+            if let Some(modes) = h.modes.as_mut() {
+                modes.current_mode_id = m.current_mode_id.clone();
+            }
+        }),
+        _ => {}
+    }
+}
+
+/// Atiende una petición de la cara norte sin detener la sesión.
+fn control(cx: &ConnectionTo<Agent>, sid: &SessionId, hub: &Arc<Hub>, id: AgentId, c: Control) {
+    let (cx2, sid, hub) = (cx.clone(), sid.clone(), hub.clone());
+    let _ = cx.spawn(async move {
+        match c {
+            Control::SetConfig {
+                id: opt,
+                value,
+                reply,
+            } => {
+                let r = cx2
+                    .send_request(SetSessionConfigOptionRequest::new(sid, opt, value))
+                    .block_task()
+                    .await
+                    .map(|resp| {
+                        hub.update(id, |h| h.config = resp.config_options.clone());
+                        resp.config_options
+                    })
+                    .map_err(|e| e.to_string());
+                let _ = reply.send(r);
+            }
+            Control::SetMode { mode, reply } => {
+                let r = cx2
+                    .send_request(SetSessionModeRequest::new(sid, mode.clone()))
+                    .block_task()
+                    .await;
+                if r.is_ok() {
+                    hub.update(id, |h| {
+                        if let Some(m) = h.modes.as_mut() {
+                            m.current_mode_id = mode;
+                        }
+                    });
+                }
+                let _ = reply.send(r.map(|_| ()).map_err(|e| e.to_string()));
+            }
+        }
+        Ok(())
+    });
 }
 
 async fn run_session(
@@ -225,11 +330,14 @@ async fn run_session(
         cwd,
         gate,
         permissions,
+        hub,
+        setup,
+        orders: orders_tx,
     } = ctx;
     let Pipes { stdin, stdout } = pipes;
     let slot: TurnSlot = Arc::default();
     let meter = Arc::new(broker::TokenMeter::default());
-    let (slot_n, meter_n) = (slot.clone(), meter.clone());
+    let (slot_n, meter_n, hub_n) = (slot.clone(), meter.clone(), hub.clone());
     let write_gate = gate.clone();
     let root = cwd.clone();
     let read_root = cwd.clone();
@@ -240,6 +348,7 @@ async fn run_session(
         .name("wari-south")
         .on_receive_notification(
             async move |n: SessionNotification, _cx| {
+                note_harness(&hub_n, id, &n.update);
                 if let Some(tx) = slot_n.lock().expect("slot").as_ref() {
                     for ev in broker::events_from_update(&n.update, &meter_n) {
                         let _ = tx.send(ev);
@@ -288,16 +397,40 @@ async fn run_session(
         .connect_with(
             ByteStreams::new(stdin.compat_write(), stdout.compat()),
             async |cx| {
-                cx.send_request(
-                    InitializeRequest::new(ProtocolVersion::V1)
-                        .client_capabilities(broker::client_capabilities()),
-                )
-                .block_task()
-                .await?;
-                let session = cx
-                    .send_request(NewSessionRequest::new(cwd.clone()))
+                let init = cx
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1)
+                            .client_capabilities(broker::client_capabilities()),
+                    )
                     .block_task()
                     .await?;
+                let caps = init.agent_capabilities;
+                let SessionSetup {
+                    mcp_servers,
+                    instructions,
+                } = setup;
+                let mut req = NewSessionRequest::new(cwd.clone())
+                    .mcp_servers(usable_mcp(mcp_servers, &caps.mcp_capabilities));
+                // Sin prompt de sistema, las instrucciones van delante del
+                // primer mensaje normal.
+                let mut preamble = None;
+                if let Some(text) = instructions {
+                    if caps.session_capabilities.system_prompt.is_some() {
+                        req = req.system_prompt(
+                            SystemPrompt::new(vec![ContentBlock::Text(TextContent::new(text))])
+                                .mode(SystemPromptMode::Append),
+                        );
+                    } else {
+                        preamble = Some(text);
+                    }
+                }
+                hub.update(id, |h| h.caps = Some(caps));
+                let session = cx.send_request(req).block_task().await?;
+                hub.update(id, |h| {
+                    h.modes = session.modes.clone();
+                    h.config = session.config_options.clone().unwrap_or_default();
+                });
+                hub.attach(id, orders_tx.clone());
                 if let Some(r) = ready.take() {
                     let _ = r.send(Ok(()));
                 }
@@ -307,7 +440,17 @@ async fn run_session(
                         Order::Cancel => {
                             let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
                         }
+                        Order::Control(c) => control(&cx, &session_id, &hub, id, c),
                         Order::Prompt { text, events, done } => {
+                            let text = match preamble.take() {
+                                // Un comando `/` llega tal cual: el preámbulo espera.
+                                Some(p) if text.trim_start().starts_with('/') => {
+                                    preamble = Some(p);
+                                    text
+                                }
+                                Some(p) => format!("{p}\n\n---\n\n{text}"),
+                                None => text,
+                            };
                             let turn_events = events.clone();
                             meter.begin_turn();
                             *slot.lock().expect("slot") = Some(events);
@@ -336,6 +479,7 @@ async fn run_session(
                                         Some(Order::Cancel) => {
                                             let _ = cx.send_notification(CancelNotification::new(session_id.clone()));
                                         }
+                                        Some(Order::Control(c)) => control(&cx, &session_id, &hub, id, c),
                                         // El supervisor no manda otro prompt a mitad de turno.
                                         Some(Order::Prompt { .. }) => {}
                                         // Se soltó el driver (tras `shutdown`): aunque un
@@ -353,6 +497,7 @@ async fn run_session(
             },
         )
         .await;
+    hub.remove(id);
     if let (Err(e), Some(r)) = (result, ready.take()) {
         let _ = r.send(Err(format!("ACP: {e}")));
     }

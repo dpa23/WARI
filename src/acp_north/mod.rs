@@ -5,6 +5,7 @@
 pub mod commands;
 pub mod echo;
 mod pipeline_run;
+mod view;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -13,22 +14,27 @@ use std::sync::{Arc, Mutex, OnceLock};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Implementation,
-    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, EmbeddedResourceResource,
+    Implementation, InitializeRequest, InitializeResponse, McpServer, NewSessionRequest,
+    NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SessionConfigOptionValue, SessionId, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, SetSessionModeRequest,
+    SetSessionModeResponse, StopReason, TextContent, ToolCall, ToolCallId, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, Client, ConnectTo};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::acp_south::{PermissionPolicy, SouthLauncher};
+use crate::acp_south::harness::Hub;
+use crate::acp_south::registry::Registry;
+use crate::acp_south::{PermissionPolicy, SessionSetup, SouthLauncher};
 use crate::config::{Config, Permissions};
 use crate::orch::{
-    AgentId, AgentSpec, AgentState, BoxFuture, Handle, LoopLimits, OrchError, Snapshot, Supervisor,
+    AgentId, AgentState, BoxFuture, Handle, LoopLimits, OrchError, Snapshot, Supervisor,
     SupervisorConfig, TurnEnd, TurnEvent, Update,
 };
+use view::{AGENT_OPTION, Current};
 
 /// Cuánto debe durar una pausa para preguntar en Zed (si el turno acaba
 /// enseguida, no hay nada que decidir).
@@ -50,8 +56,10 @@ struct Sess {
     no: u32,
     /// Agente de cada perfil en esta sesión (el que atiende `@perfil`).
     agents: HashMap<String, AgentId>,
-    /// Perfil del último `@agente`: recibe los mensajes sin `@`.
-    last: Option<String>,
+    /// A quién van los mensajes sin destino (el selector «Agente»).
+    current: Current,
+    /// Servidores MCP que Zed dio a la sesión: los reciben sus agentes.
+    mcp: Vec<McpServer>,
     /// Agente cuyo turno sigue el chat: a él va `session/cancel`.
     active: Option<AgentId>,
     /// Hay un turno de chat en curso (`@agente` o pipeline).
@@ -99,6 +107,14 @@ pub struct North {
     handle: Handle,
     root: PathBuf,
     config: Arc<Config>,
+    /// Perfiles, calculados una vez (el lanzador usa los mismos).
+    registry: Arc<Registry>,
+    /// Los perfiles instalados, por nombre.
+    installed: Arc<Vec<String>>,
+    /// Harness de cada agente lanzado.
+    hub: Arc<Hub>,
+    /// Serializa la creación de instancias (ver `ensure`).
+    ensuring: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<State>>,
     conn: Arc<OnceLock<ConnectionTo<Client>>>,
 }
@@ -122,11 +138,36 @@ impl North {
             }
         };
         let project = root.clone();
+        let registry = Arc::new(config.registry());
+        let installed = Arc::new(
+            registry
+                .installed()
+                .iter()
+                .map(|p| p.name.clone())
+                .collect::<Vec<_>>(),
+        );
+        let hub: Arc<Hub> = Arc::default();
+        let setup_state = state.clone();
         let launcher = Arc::new(SouthLauncher {
-            registry: config.registry(),
+            registry: (*registry).clone(),
             guard,
             cwd: root.clone(),
             permissions: policy,
+            hub: hub.clone(),
+            setup: Some(Arc::new(move |_id, spec| {
+                // Los servidores MCP de la sesión de Zed que lanzó al agente.
+                let st = setup_state.lock().unwrap_or_else(|e| e.into_inner());
+                let mcp = st
+                    .routes
+                    .get(&spec.name)
+                    .and_then(|key| st.sessions.get(key))
+                    .map(|s| s.mcp.clone())
+                    .unwrap_or_default();
+                SessionSetup {
+                    mcp_servers: mcp,
+                    instructions: None,
+                }
+            })),
         });
         let handle = Supervisor::spawn(
             SupervisorConfig {
@@ -141,6 +182,10 @@ impl North {
             handle,
             root: project,
             config: Arc::new(config),
+            registry,
+            installed,
+            hub,
+            ensuring: Arc::default(),
             state,
             conn,
         }
@@ -158,6 +203,28 @@ impl North {
     ) -> agent_client_protocol::Result<()> {
         let (n_init, n_new, n_cancel, n_prompt) =
             (self.clone(), self.clone(), self.clone(), self.clone());
+        let (n_cfg, n_mode) = (self.clone(), self.clone());
+        // Lo que cambia en el harness de un agente llega a las sesiones de
+        // Zed que lo tienen como actual.
+        let watcher = {
+            let n = self.clone();
+            let mut rx = self.hub.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    let keys = match rx.recv().await {
+                        Ok(id) => n.sessions_showing(id),
+                        Err(RecvError::Lagged(_)) => {
+                            let st = n.state.lock().expect("estado");
+                            st.sessions.keys().cloned().collect()
+                        }
+                        Err(RecvError::Closed) => break,
+                    };
+                    for k in keys {
+                        n.push_view(&k);
+                    }
+                }
+            })
+        };
         let r = Agent
             .v1()
             .name("wari")
@@ -173,7 +240,7 @@ impl North {
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |req: NewSessionRequest, responder, _cx| {
+                async move |req: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                     // Un proceso supervisa una carpeta: la de su lanzamiento,
                     // que Zed hace en la raíz del proyecto.
                     let mut notes = Vec::new();
@@ -188,19 +255,103 @@ impl North {
                         notes.push(format!("⚠ {w}"));
                     }
                     let warn = (!notes.is_empty()).then(|| format!("{}\n\n", notes.join("\n")));
-                    let mut st = n_new.state.lock().expect("estado");
-                    st.next_session += 1;
-                    let no = st.next_session;
-                    let id = format!("wari-{no}");
-                    st.sessions.insert(
-                        id.clone(),
-                        Sess {
-                            no,
-                            warn,
-                            ..Sess::default()
-                        },
+                    let id = {
+                        let mut st = n_new.state.lock().expect("estado");
+                        st.next_session += 1;
+                        let no = st.next_session;
+                        let id = format!("wari-{no}");
+                        st.sessions.insert(
+                            id.clone(),
+                            Sess {
+                                no,
+                                warn,
+                                mcp: req.mcp_servers.clone(),
+                                ..Sess::default()
+                            },
+                        );
+                        id
+                    };
+                    let r = responder.respond(
+                        NewSessionResponse::new(id.clone())
+                            .config_options(n_new.options(&id))
+                            .modes(n_new.modes(&Current::Auto)),
                     );
-                    responder.respond(NewSessionResponse::new(id))
+                    // Después de la respuesta: Zed ya conoce la sesión.
+                    let n = n_new.clone();
+                    let _ = cx.spawn(async move {
+                        n.show(&id).await;
+                        Ok(())
+                    });
+                    r
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: SetSessionConfigOptionRequest, responder, cx: ConnectionTo<Client>| {
+                    let n = n_cfg.clone();
+                    let key = req.session_id.0.to_string();
+                    if &*req.config_id.0 == AGENT_OPTION {
+                        let value = match &req.value {
+                            SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
+                            _ => {
+                                return responder.respond_with_error(
+                                    agent_client_protocol::Error::invalid_params()
+                                        .data("«Agente» es una lista"),
+                                );
+                            }
+                        };
+                        return match n.switch(&key, &value) {
+                            Ok(()) => {
+                                let r = responder
+                                    .respond(SetSessionConfigOptionResponse::new(n.options(&key)));
+                                let _ = cx.spawn(async move {
+                                    n.show(&key).await;
+                                    Ok(())
+                                });
+                                r
+                            }
+                            Err(e) => responder.respond_with_error(
+                                agent_client_protocol::Error::invalid_params().data(e),
+                            ),
+                        };
+                    }
+                    // Una opción del agente actual: se le pasa tal cual.
+                    let Some(id) = n.current_instance(&key) else {
+                        return responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_params()
+                                .data("el agente aún no está listo"),
+                        );
+                    };
+                    cx.spawn(async move {
+                        match n.hub.set_config(id, req.config_id, req.value).await {
+                            Ok(_) => responder
+                                .respond(SetSessionConfigOptionResponse::new(n.options(&key))),
+                            Err(e) => responder.respond_with_error(
+                                agent_client_protocol::Error::internal_error().data(e),
+                            ),
+                        }
+                    })
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |req: SetSessionModeRequest, responder, cx: ConnectionTo<Client>| {
+                    // Los modos de WARI son los agentes (clientes sin opciones).
+                    let n = n_mode.clone();
+                    let key = req.session_id.0.to_string();
+                    match n.switch(&key, &req.mode_id.0) {
+                        Ok(()) => {
+                            let r = responder.respond(SetSessionModeResponse::new());
+                            let _ = cx.spawn(async move {
+                                n.show(&key).await;
+                                Ok(())
+                            });
+                            r
+                        }
+                        Err(e) => responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_params().data(e),
+                        ),
+                    }
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -231,7 +382,9 @@ impl North {
                     let _ = n_prompt.conn.set(cx.clone());
                     let n = n_prompt.clone();
                     let key = req.session_id.0.to_string();
-                    let cmd = commands::parse(&prompt_text(&req));
+                    let cmd = commands::parse(&prompt_text(&req), |name| {
+                        n.installed.iter().any(|p| p == name)
+                    });
                     // Se marca aquí, en el bucle de despacho: un `session/cancel`
                     // posterior ya encuentra el turno.
                     let turn = cmd.is_turn().then(|| n.begin(&key));
@@ -266,6 +419,7 @@ impl North {
             )
             .connect_to(transport)
             .await;
+        watcher.abort();
         self.handle.shutdown().await;
         r
     }
@@ -299,6 +453,16 @@ impl North {
             Command::Help => say(commands::HELP.to_string()),
             Command::Invalid(m) => say(m),
             Command::Agents => say(self.agents_text()),
+            Command::Use(value) => {
+                let value = value.unwrap_or_else(|| view::AUTO.to_string());
+                match self.switch(key, &value) {
+                    Ok(()) => {
+                        say(format!("Los mensajes sin destino van ahora a: {value}."));
+                        self.show(key).await;
+                    }
+                    Err(e) => say(e),
+                }
+            }
             Command::Status => say(self.status_text().await),
             Command::Pause(n) => say(report(self.handle.pause(AgentId(n)).await, "pausado", n)),
             Command::Resume(n) => say(report(self.handle.resume(AgentId(n)).await, "reanudado", n)),
@@ -343,12 +507,19 @@ impl North {
     }
 
     fn agents_text(&self) -> String {
-        let reg = self.config.registry();
-        let installed: Vec<_> = reg.installed().iter().map(|p| p.name.clone()).collect();
-        let all: Vec<_> = reg.names().map(String::from).collect();
+        let all: Vec<_> = self.registry.names().map(String::from).collect();
+        let mut out = String::new();
+        for p in self.installed.iter() {
+            out += &format!("- **{p}**: {}\n", self.description(p));
+        }
         format!(
-            "Instalados: {}\nConocidos: {}",
-            join_or(&installed, "ninguno"),
+            "Instalados:\n{}\nPrincipal del modo auto: {}\nConocidos: {}",
+            if out.is_empty() {
+                "ninguno\n".to_string()
+            } else {
+                out
+            },
+            self.lead().unwrap_or_else(|| "ninguno".into()),
             all.join(", ")
         )
     }
@@ -396,41 +567,22 @@ impl North {
         agent: Option<String>,
         text: String,
     ) -> StopReason {
-        let reg = self.config.registry();
-        let (profile, existing, no) = {
-            let mut st = self.state.lock().expect("estado");
-            let Some(sess) = st.sessions.get_mut(key) else {
-                drop(st);
-                send_text(cx, sid, "Sesión desconocida.".into());
-                return StopReason::EndTurn;
-            };
-            let profile = agent
-                .or_else(|| sess.last.clone())
-                .or_else(|| self.config.default_agent.clone())
-                .or_else(|| reg.installed().first().map(|p| p.name.clone()));
-            let Some(profile) = profile else {
-                drop(st);
-                send_text(
-                    cx,
-                    sid,
-                    "No hay agentes instalados. Escribe `/wari agents`.".into(),
-                );
-                return StopReason::EndTurn;
-            };
-            if reg.get(&profile).is_some() {
-                sess.last = Some(profile.clone());
-            }
-            (profile.clone(), sess.agents.get(&profile).copied(), sess.no)
+        let current = {
+            let st = self.state.lock().expect("estado");
+            st.sessions.get(key).map(|s| s.current.clone())
         };
-        if reg.get(&profile).is_none() {
-            let known: Vec<_> = reg.names().map(String::from).collect();
+        let Some(current) = current else {
+            send_text(cx, sid, "Sesión desconocida.".into());
+            return StopReason::EndTurn;
+        };
+        let Some(profile) = agent.or_else(|| self.target(&current)) else {
             send_text(
                 cx,
                 sid,
-                format!("No conozco a «{profile}». Perfiles: {}", known.join(", ")),
+                "No hay agentes instalados. Escribe `/wari agents`.".into(),
             );
             return StopReason::EndTurn;
-        }
+        };
         if text.is_empty() {
             send_text(cx, sid, format!("¿Qué le digo a @{profile}?"));
             return StopReason::EndTurn;
@@ -439,16 +591,25 @@ impl North {
             // Cancelado antes de lanzar nada.
             return StopReason::Cancelled;
         }
-        let mut rx = self.handle.subscribe();
-        let mut id = None;
-        if let Some(old) = existing {
-            match self.handle.prompt(old, text.clone()).await {
-                Ok(()) => id = Some(old),
-                // Parado o caído: se sustituye por uno nuevo.
-                Err(OrchError::State(AgentState::Stopped)) => {}
-                Err(OrchError::State(AgentState::Failed)) => {
-                    let _ = self.handle.stop(old).await;
+        let mut found = None;
+        // Si la instancia murió entre `ensure` y el turno, se sustituye una vez.
+        for _ in 0..2 {
+            let candidate = match self.ensure(key, &profile).await {
+                Ok(i) => i,
+                Err(e) => {
+                    send_text(cx, sid, e);
+                    return StopReason::EndTurn;
                 }
+            };
+            // Después de `ensure`: el reposo inicial de una instancia nueva no
+            // es el final de este turno.
+            let rx = self.handle.subscribe();
+            match self.handle.prompt(candidate, text.clone()).await {
+                Ok(()) => {
+                    found = Some((candidate, rx));
+                    break;
+                }
+                Err(OrchError::State(AgentState::Stopped | AgentState::Failed)) => continue,
                 Err(e) => {
                     send_text(
                         cx,
@@ -459,27 +620,14 @@ impl North {
                 }
             }
         }
-        let id = match id {
-            Some(id) => id,
-            None => {
-                let spec = AgentSpec {
-                    name: self.reserve(key, &format!("{profile}.{no}")),
-                    profile: profile.clone(),
-                    can_edit: true,
-                    budget: self.config.budget.budget(),
-                };
-                match self.handle.submit(spec, text).await {
-                    Ok(id) => id,
-                    Err(e) => {
-                        send_text(cx, sid, format!("No se pudo iniciar @{profile}: {e}"));
-                        return StopReason::EndTurn;
-                    }
-                }
-            }
+        let Some((id, mut rx)) = found else {
+            send_text(
+                cx,
+                sid,
+                format!("@{profile} no arranca: mira `/wari status`."),
+            );
+            return StopReason::EndTurn;
         };
-        if let Some(s) = self.state.lock().expect("estado").sessions.get_mut(key) {
-            s.agents.insert(profile.clone(), id);
-        }
         if !self.activate(key, id) {
             let _ = self.handle.cancel(id).await;
         }
@@ -829,16 +977,25 @@ fn settle_dialog(
     }
 }
 
-/// Texto del prompt (los bloques que no son texto se ignoran).
+/// Texto del prompt. Las menciones de Zed (`@archivo`) llegan como enlaces
+/// o recursos: pasan como enlace (o con su texto) para que el agente los lea;
+/// imágenes y audio se omiten.
 fn prompt_text(req: &PromptRequest) -> String {
     req.prompt
         .iter()
         .filter_map(|b| match b {
-            ContentBlock::Text(t) => Some(t.text.as_str()),
+            ContentBlock::Text(t) => Some(t.text.clone()),
+            ContentBlock::ResourceLink(l) => Some(format!("[{}]({})", l.name, l.uri)),
+            ContentBlock::Resource(r) => match &r.resource {
+                EmbeddedResourceResource::TextResourceContents(t) => {
+                    Some(format!("\n[{}]\n```\n{}\n```\n", t.uri, t.text))
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("")
 }
 
 /// Id de llamada a herramienta único en la sesión de Zed: dos hijos pueden
@@ -863,14 +1020,6 @@ fn retag(u: SessionUpdate, id: AgentId) -> SessionUpdate {
 
 fn size(s: Option<u64>) -> String {
     s.map_or_else(|| "—".to_string(), |b| b.to_string())
-}
-
-fn join_or(v: &[String], empty: &str) -> String {
-    if v.is_empty() {
-        empty.to_string()
-    } else {
-        v.join(", ")
-    }
 }
 
 fn report(r: Result<(), OrchError>, ok: &str, n: u32) -> String {

@@ -26,6 +26,8 @@ fn sup(dir: &std::path::Path, policy: PermissionPolicy) -> Handle {
         guard: Some(env!("CARGO_BIN_EXE_wari").into()),
         cwd: dir.to_path_buf(),
         permissions: policy,
+        hub: Arc::default(),
+        setup: None,
     });
     Supervisor::spawn(
         SupervisorConfig {
