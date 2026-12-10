@@ -262,14 +262,20 @@ impl Config {
 
         let proj_path = root.join(".wari").join("config.json");
         if let Some(raw) = read_raw(&proj_path, Some(root))? {
+            // Topes: el proyecto solo los baja.
             if let Some(m) = raw.max_active {
-                cfg.max_active = m;
+                cfg.max_active = cfg.max_active.min(m);
             }
             if raw.default_agent.is_some() {
                 cfg.default_agent = raw.default_agent;
             }
-            if let Some(s) = raw.snapshots {
-                cfg.snapshots = s;
+            match raw.snapshots {
+                Some(false) if cfg.snapshots => cfg.warnings.push(format!(
+                    "`{}`: se ignoró `snapshots: false` (un repositorio no puede quitar las instantáneas con las que se revierte; configúralo en `~/.config/wari/config.json`).",
+                    proj_path.display()
+                )),
+                Some(s) => cfg.snapshots = s,
+                None => {}
             }
             if let Some(b) = raw.budget {
                 cfg.budget = b.within(&cfg.budget);
@@ -373,7 +379,8 @@ mod tests {
         std::fs::write(
             d.join(".wari/config.json"),
             r#"{
-                "max_active": 3,
+                "max_active": 64,
+                "snapshots": false,
                 "permissions": "allow",
                 "budget": { "max_turns": 999, "max_seconds": 30 },
                 "agents": {
@@ -384,7 +391,8 @@ mod tests {
         )
         .unwrap();
         let c = Config::load_with_user(&d, Some(&user_file)).unwrap();
-        assert_eq!(c.max_active, 3);
+        assert_eq!(c.max_active, 2, "no sube el cupo");
+        assert!(c.snapshots, "no quita las instantáneas");
         assert_eq!(c.permissions, Permissions::Forward);
         assert_eq!(c.budget.max_turns, Some(10), "no amplía tope del usuario");
         assert_eq!(c.budget.max_seconds, Some(30), "sí añade tope más estricto");
@@ -392,13 +400,27 @@ mod tests {
         assert_eq!(reg.get("opencode").unwrap().program, "opencode");
         assert!(reg.get("malo").is_none());
         assert_eq!(reg.get("mio").unwrap().program, "seguro");
-        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+        assert_eq!(c.warnings.len(), 3, "{:?}", c.warnings);
+        assert!(c.warnings.iter().any(|w| w.contains("snapshots: false")));
 
-        // Endurecer permisos a `deny` desde el proyecto sí se acepta sin aviso.
-        std::fs::write(d.join(".wari/config.json"), r#"{"permissions":"deny"}"#).unwrap();
+        // Endurecer sí se acepta sin aviso: permisos a `deny`, menos cupo.
+        std::fs::write(
+            d.join(".wari/config.json"),
+            r#"{"permissions":"deny","max_active":1,"snapshots":true}"#,
+        )
+        .unwrap();
         let c2 = Config::load_with_user(&d, Some(&user_file)).unwrap();
         assert_eq!(c2.permissions, Permissions::Deny);
+        assert_eq!(c2.max_active, 1);
+        assert!(c2.snapshots);
         assert!(c2.warnings.is_empty(), "{:?}", c2.warnings);
+
+        // Lo que el usuario apagó, el proyecto puede dejarlo apagado.
+        std::fs::write(&user_file, r#"{"snapshots":false}"#).unwrap();
+        std::fs::write(d.join(".wari/config.json"), r#"{"snapshots":false}"#).unwrap();
+        let c3 = Config::load_with_user(&d, Some(&user_file)).unwrap();
+        assert!(!c3.snapshots);
+        assert!(c3.warnings.is_empty(), "{:?}", c3.warnings);
         std::fs::remove_dir_all(d).ok();
     }
 }

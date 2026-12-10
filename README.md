@@ -79,7 +79,7 @@ Cuando un agente se pausa (por un bucle, un choque o `/wari pause`), Zed pregunt
 Todo es opcional. Hay dos niveles:
 
 - **Usuario (`~/.config/wari/config.json`, o la ruta en `$WARI_CONFIG`):** de confianza; admite todos los campos, incluidos `agents` y `permissions: "allow"`.
-- **Proyecto (`.wari/config.json` en la raíz):** puede venir en un repositorio ajeno, así que solo admite opciones seguras (`max_active`, `default_agent`, `snapshots`, `budget` sin superar el del usuario y endurecer `permissions` a `"deny"`). Si intenta definir `agents` o relajar `permissions`, WARI lo ignora y avisa en el chat.
+- **Proyecto (`.wari/config.json` en la raíz):** puede venir en un repositorio ajeno, así que solo puede elegir `default_agent` y endurecer lo demás: bajar `max_active` y los topes de `budget`, `permissions: "deny"` y `snapshots: true`. Si intenta definir `agents`, relajar `permissions` o quitar las instantáneas, WARI lo ignora y avisa en el chat. Un cupo o un tope más alto que el vigente se queda en el vigente.
 
 ```json
 {
@@ -118,6 +118,7 @@ Todo es opcional. Hay dos niveles:
 - Con `manual` (por omisión) y `semi`, al terminar un paso que no es el último Zed pregunta si seguir, revertir el paso o parar. `auto` sigue sin preguntar y exige presupuesto.
 - `require`: la respuesta del paso debe contener ese texto para pasar.
 - El `budget` de un paso solo endurece los topes de la configuración, nunca los amplía: el pipeline es del proyecto.
+- Los topes son por agente y cada paso es un agente: un pipeline de N pasos puede gastar hasta N veces el tope, y los pasos `auto` no preguntan entre sí. Antes de lanzar un pipeline ajeno, léelo. Se puede parar en cualquier momento desde Zed.
 
 ## Agentes probados
 
