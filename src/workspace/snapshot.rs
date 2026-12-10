@@ -276,7 +276,12 @@ fn command(root: &Path, args: &[&str], index: Option<&Path>, literal: bool) -> C
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
+        // Ni que cambie cómo se leen las rutas: con cualquiera de estas,
+        // `check-ignore` (y `ls-tree` con glob o icase) sale con 128.
         .env_remove("GIT_LITERAL_PATHSPECS")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -611,6 +616,26 @@ mod tests {
         assert_eq!(s.read(&tree, ":a.txt").unwrap(), file(b"dos puntos"));
         assert_eq!(s.read(&tree, "nuevo[1].txt").unwrap(), Some(Prev::Absent));
         assert_eq!(s.read(&tree, ":b.txt").unwrap(), Some(Prev::Absent));
+    }
+
+    /// Fijarlas en el entorno de las pruebas afectaría a las demás, que
+    /// corren en paralelo: se comprueba que la orden las quita.
+    #[test]
+    fn git_no_hereda_variables_que_cambian_las_rutas() {
+        let cmd = command(Path::new("."), &["status"], None, false);
+        let removed: Vec<String> = cmd
+            .get_envs()
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        for v in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            assert!(removed.iter().any(|r| r == v), "{v}: {removed:?}");
+        }
     }
 
     #[cfg(unix)]
