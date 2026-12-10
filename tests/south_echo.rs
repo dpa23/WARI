@@ -265,16 +265,23 @@ async fn shutdown_no_deja_huerfanos() {
     panic!("el nieto {pid} sigue vivo tras shutdown");
 }
 
+/// ¿Sigue vivo? Un zombi cuenta como muerto.
 fn alive(pid: i32) -> bool {
-    // /proc/<pid>/stat con estado Z cuenta como muerto.
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => !s
-            .rsplit(')')
-            .next()
-            .unwrap_or("")
-            .trim_start()
-            .starts_with('Z'),
-        Err(_) => false,
+    if cfg!(target_os = "linux") {
+        // /proc/<pid>/stat con estado Z cuenta como muerto.
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(s) => !s
+                .rsplit(')')
+                .next()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with('Z'),
+            Err(_) => false,
+        }
+    } else {
+        // Sin /proc (macOS), la señal 0: un zombi responde ESRCH o EPERM, y
+        // como el proceso es nuestro, EPERM no es un permiso denegado.
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
     }
 }
 
