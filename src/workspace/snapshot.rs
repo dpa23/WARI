@@ -178,10 +178,18 @@ impl Snapshots {
 
     /// ¿Ignora git esta ruta (por patrones, esté o no seguida)?
     fn ignored(&self, rel: &str) -> io::Result<bool> {
-        // `git check-ignore` rechaza `--literal-pathspecs` con código 128.
+        // `git check-ignore` rechaza `--literal-pathspecs` (código 128); con
+        // `./` delante, un nombre como `:b.txt` no se lee como magia de
+        // pathspec (sería `b.txt`).
         match git_status(
             &self.root,
-            &["check-ignore", "-q", "--no-index", "--", rel],
+            &[
+                "check-ignore",
+                "-q",
+                "--no-index",
+                "--",
+                &format!("./{rel}"),
+            ],
             READ_TIMEOUT,
         )? {
             0 => Ok(true),
@@ -575,7 +583,8 @@ mod tests {
     }
 
     #[test]
-    fn rutas_con_corchetes_o_comodines_se_leen_literalmente() {
+    #[cfg(unix)] // `:` no vale en un nombre de archivo de Windows
+    fn rutas_con_dos_puntos_o_comodines_se_leen_literalmente() {
         if !has_git() {
             return;
         }
@@ -583,17 +592,25 @@ mod tests {
         let root = t.path();
         std::fs::write(root.join("a[0].txt"), "cero").unwrap();
         std::fs::write(root.join("a0.txt"), "otro").unwrap();
+        // Sin `--literal-pathspecs`, `ls-tree` busca `:a.txt` como `a.txt`
+        // (magia de pathspec): no lo encuentra, `:a.txt` contaría como
+        // ausente y revertir lo borraría.
+        std::fs::write(root.join(":a.txt"), "dos puntos").unwrap();
+        // Y `check-ignore` tomaría `:b.txt` por `b.txt`, que está ignorado.
+        std::fs::write(root.join(".gitignore"), "/b.txt\n").unwrap();
         let s = Snapshots::open(root).unwrap();
         let tree = s.take().unwrap();
         std::fs::write(root.join("a[0].txt"), "cambiado").unwrap();
-        assert_eq!(
-            s.read(&tree, "a[0].txt").unwrap(),
+        let file = |b: &[u8]| {
             Some(Prev::File {
-                bytes: b"cero".to_vec(),
-                executable: false
+                bytes: b.to_vec(),
+                executable: false,
             })
-        );
+        };
+        assert_eq!(s.read(&tree, "a[0].txt").unwrap(), file(b"cero"));
+        assert_eq!(s.read(&tree, ":a.txt").unwrap(), file(b"dos puntos"));
         assert_eq!(s.read(&tree, "nuevo[1].txt").unwrap(), Some(Prev::Absent));
+        assert_eq!(s.read(&tree, ":b.txt").unwrap(), Some(Prev::Absent));
     }
 
     #[cfg(unix)]

@@ -309,7 +309,7 @@ Formato: fecha · decisión · motivo · alternativas descartadas.
   - Separación de confianza entre configuración de usuario (`~/.config/wari/config.json` / `$WARI_CONFIG`) y de proyecto (`.wari/config.json`), impidiendo que un repositorio clonado inyecte comandos en `agents` o relaje `permissions` a `"allow"` (avisa en el chat).
   - Endurecimiento frente a enlaces simbólicos en `.wari` y `.wari/.gitignore` (creación paso a paso sin seguir enlaces en checkpoints e instantáneas, y `create_new` atómico para `.gitignore` y la semilla del índice).
   - `open_regular` y tope de lectura en `fs/read_text_file` (16 MiB), `Config::load` y `Pipeline::load` (1 MiB), evitando agotar el pool bloqueante con FIFOs o la RAM con archivos enormes.
-  - `--literal-pathspecs` en `git ls-tree` para nombres de archivo con corchetes o comodines.
+  - `--literal-pathspecs` en `git ls-tree`. El motivo que dio agy (corchetes y comodines) no aplica: `ls-tree` ya los toma literalmente. Sí hace falta para los nombres que empiezan por `:`, que git lee como magia de pathspec: `ls-tree -- :a.txt` buscaba `a.txt`; si no existía, `:a.txt` contaba como ausente y revertir lo borraba. El contenido no se veía afectado: sale de `cat-file <árbol>::a.txt`, que sí es literal. Claude añadió el mismo arreglo en `check-ignore` (con `./` delante, porque rechaza `--literal-pathspecs`) y una prueba que falla sin cada uno.
 - **CI en GitHub Actions** sobre `main` y `rust-acp`:
   - Linux y macOS corren `scripts/check.sh`.
   - Windows corre `cargo build` y `clippy`.
