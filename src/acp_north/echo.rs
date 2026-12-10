@@ -19,6 +19,9 @@
 //! - `ask <agente> <mensaje…>` → encarga trabajo a `<agente>` por el servidor MCP `wari`
 //! - `ask --escribe <ruta> <agente> <mensaje…>` → escribe `del padre` en `<ruta>`
 //!   con `fs/write_text_file` y después encarga por MCP
+//! - `ask --sigue <agente> <mensaje…>` → como `ask`, pero al cancelarse el turno
+//!   la llamada MCP sigue en vuelo (como un agente que no cancela sus llamadas)
+//! - `terco <ms>` → espera `ms` sin atender la cancelación
 //! - `/uso` → su comando `/`: `uso: 42% (velocidad: <v>)`
 //! - `instrucciones` → las instrucciones de WARI que llegaron delante del
 //!   mensaje (`ninguna` si no llegaron)
@@ -419,6 +422,18 @@ async fn run_prompt(
             );
             text(cx, &sid, "tokens");
         }
+        ("ask", Some("--sigue"), _) => {
+            let rest = input.trim().strip_prefix("ask").unwrap_or("").trim_start();
+            let rest = rest.strip_prefix("--sigue").unwrap_or("").to_string();
+            let (cx2, sid2, cwd2) = (cx.clone(), sid.clone(), cwd.clone());
+            let task = tokio::spawn(async move {
+                run_ask(&cx2, &sid2, &cwd2, wari_mcp.as_ref(), &rest).await;
+            });
+            tokio::select! {
+                _ = task => {}
+                _ = cancel.notified() => return StopReason::Cancelled,
+            }
+        }
         ("ask", ..) => {
             let trimmed = input.trim();
             let rest = trimmed.strip_prefix("ask").unwrap_or("");
@@ -426,6 +441,10 @@ async fn run_prompt(
                 () = run_ask(cx, &sid, &cwd, wari_mcp.as_ref(), rest) => {}
                 _ = cancel.notified() => return StopReason::Cancelled,
             }
+        }
+        ("terco", Some(ms), _) => {
+            tokio::time::sleep(Duration::from_millis(ms.parse().unwrap_or(0))).await;
+            text(cx, &sid, "terco");
         }
         _ => text(cx, &sid, format!("eco: {}", input.trim())),
     }

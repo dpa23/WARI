@@ -1356,3 +1356,138 @@ async fn un_encargo_cuya_respuesta_nadie_espera_se_deshace() {
     until(&h, q, AgentState::Running).await;
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancelar_mientras_se_toma_la_instantanea_cierra_el_turno() {
+    let dir = tmp("cancela-instantanea");
+    if !git_init(&dir) {
+        return; // sin git
+    }
+    std::fs::write(dir.join("a.txt"), "v0").unwrap();
+    let (h, l) = sup_full(vec![], 1, None, Some(dir.clone()));
+    let mut updates = h.subscribe();
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    // En cuanto arranca el turno, antes de que git acabe la instantánea:
+    // el prompt sale después.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(Update::State {
+                id,
+                state: AgentState::Running,
+            }) = updates.recv().await
+                && id == a
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    h.cancel_now(a);
+    turn_ended(&mut updates, a).await;
+    until(&h, a, AgentState::Idle).await;
+    assert_eq!(
+        l.probes.lock().unwrap()[0].turns.load(Ordering::SeqCst),
+        0,
+        "el prompt salió"
+    );
+    // El cupo quedó libre.
+    let b = h.submit(spec("b"), "x").await.unwrap();
+    until(&h, b, AgentState::Running).await;
+    h.shutdown().await;
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn quien_no_esta_en_su_turno_no_puede_encargar() {
+    let (h, _l) = sup(vec![], 2);
+    let p = h.start(spec("p")).await.unwrap();
+    let c = h.start(spec("c")).await.unwrap();
+    // El error habla de `p`, en reposo; no es el estado de `c`.
+    assert!(matches!(
+        h.delegate(p, c, "x").await,
+        Err(OrchError::Delegation(_))
+    ));
+    assert!(matches!(h.park(p, c).await, Err(OrchError::Delegation(_))));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn si_quien_encargo_acaba_su_turno_el_encargo_se_cancela() {
+    let (h, l) = sup(vec![], 2);
+    let p = h.submit(spec("p"), "x").await.unwrap();
+    until(&h, p, AgentState::Running).await;
+    let c = h.start(spec("c")).await.unwrap();
+    let d = h.delegate(p, c, "largo").await.unwrap();
+    assert_eq!(d.turn, 1);
+    until(&h, c, AgentState::Running).await;
+    prompted(&l, 1, 1).await;
+    // `p` acaba sin esperar la respuesta: nadie la espera ya.
+    l.probes.lock().unwrap()[0].release.notify_one();
+    until(&h, p, AgentState::Idle).await;
+    until(&h, c, AgentState::Idle).await;
+    // El siguiente encargo es su segundo turno.
+    h.prompt(p, "y").await.unwrap();
+    until(&h, p, AgentState::Running).await;
+    prompted(&l, 0, 2).await;
+    assert_eq!(h.delegate(p, c, "otro").await.unwrap().turn, 2);
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn lo_prestado_en_cadena_vuelve_al_primero_aunque_el_del_medio_acabe_antes() {
+    let edit = TurnEvent::Edit {
+        path: "src/x.rs".into(),
+    };
+    let (h, l) = sup(vec![edit], 2);
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    let b = h.start(spec("b")).await.unwrap();
+    let c = h.start(spec("c")).await.unwrap();
+    h.delegate(a, b, "1").await.unwrap();
+    until(&h, b, AgentState::Running).await;
+    prompted(&l, 1, 1).await;
+    h.delegate(b, c, "2").await.unwrap();
+    until(&h, c, AgentState::Running).await;
+    prompted(&l, 2, 1).await;
+    // x.rs pasó de `a` a `b` y de `b` a `c`, sin choques.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(state_of(&h, c).await, AgentState::Running);
+    // `b` acaba antes que `c`: el turno de `c` se cancela y x.rs vuelve a `a`.
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, b, AgentState::Idle).await;
+    until(&h, c, AgentState::Idle).await;
+    let q = h.submit(spec("q"), "x").await.unwrap();
+    until(&h, q, AgentState::Paused).await;
+    h.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn parar_al_encargado_devuelve_ya_lo_prestado() {
+    let x = || TurnEvent::Edit {
+        path: "src/x.rs".into(),
+    };
+    let slow = Arc::new(Notify::new());
+    let (h, l) = sup_slow(vec![], 2, None, None, Some(slow.clone()));
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    prompted(&l, 0, 1).await;
+    inject(&l, 0, x());
+    let b = h.start(spec("b")).await.unwrap();
+    h.delegate(a, b, "1").await.unwrap();
+    until(&h, b, AgentState::Running).await;
+    prompted(&l, 1, 1).await;
+    inject(&l, 1, x());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(state_of(&h, b).await, AgentState::Running);
+    // `b` tarda en morir, pero lo que tomó prestado vuelve ya a `a`, que
+    // sigue su turno: no choca con su propio archivo.
+    h.stop(b).await.unwrap();
+    inject(&l, 0, x());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(state_of(&h, a).await, AgentState::Running);
+    slow.notify_one();
+    slow.notify_one();
+    h.shutdown().await;
+}

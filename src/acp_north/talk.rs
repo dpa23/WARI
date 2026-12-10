@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use agent_client_protocol::Client;
+use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     ContentBlock, SessionId, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
     ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
@@ -259,7 +261,6 @@ impl North {
             }
         };
         let child = d.child;
-        let mut pending = Pending::new(self, d, &key);
         let call = ToolCallId::from(format!("wari-ask-{}", d.ticket));
         send_chunk(
             &cx,
@@ -274,6 +275,13 @@ impl North {
                 .content(card_content(&message, "")),
             ),
         );
+        let card = Card {
+            cx: cx.clone(),
+            sid: sid.clone(),
+            call: call.clone(),
+            ask: message.clone(),
+        };
+        let mut pending = Pending::new(self, d, &key, card);
         progress.send(format!("{profile} trabaja en el encargo"));
         let sink = Sink::Card {
             call: call.clone(),
@@ -281,32 +289,20 @@ impl North {
         };
         let out = self.stream(&cx, &sid, &mut rx, child, profile, &sink).await;
         pending.finish();
-        drop(pending);
-        // Solo si el turno encargado se completó: si no, el último turno
-        // del agente podría ser otro.
+        // Los de su turno: si no cambió nada, ninguno (no los de otro turno).
         let files = match out.ok {
             true => self
                 .handle
-                .diff(child, None)
+                .diff(child, Some(d.turn))
                 .await
                 .map(|(_, f)| f.into_iter().map(|e| e.path).collect::<Vec<_>>())
                 .unwrap_or_default(),
             false => Vec::new(),
         };
-        send_chunk(
-            &cx,
-            &sid,
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                call,
-                ToolCallUpdateFields::new()
-                    .status(if out.ok {
-                        ToolCallStatus::Completed
-                    } else {
-                        ToolCallStatus::Failed
-                    })
-                    .content(card_content(&message, &out.text)),
-            )),
-        );
+        pending.close(out.ok, &out.text);
+        // Hasta aquí cuenta como en vuelo: Zed recibe la tarjeta final antes
+        // de que el turno de chat responda (ver `North::drain_asks`).
+        drop(pending);
         let mut text = if out.text.trim().is_empty() {
             "(sin texto)".to_string()
         } else {
@@ -328,42 +324,86 @@ impl North {
         }
     }
 
-    /// Anota (o quita) un encargado en vuelo de la sesión: cancelar en Zed
-    /// lo cancela también.
-    fn track(&self, key: &str, child: AgentId, on: bool) {
+    /// Anota (o quita) un encargo en vuelo de la sesión: cancelar en Zed
+    /// cancela también al encargado. Al anotarlo, `false` si Zed ya canceló
+    /// el turno (antes de que el encargo estuviera anotado).
+    fn track(&self, key: &str, d: Delegation, on: bool) -> bool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = st.sessions.get_mut(key) {
-            if on {
-                s.asks.insert(child);
-            } else {
-                s.asks.remove(&child);
-            }
+        let Some(s) = st.sessions.get_mut(key) else {
+            return true;
+        };
+        if on {
+            s.asks.insert(d.ticket, d.child);
+            !s.cancelled
+        } else {
+            s.asks.remove(&d.ticket);
+            true
         }
     }
 }
 
+/// La tarjeta de un encargo en Zed.
+struct Card {
+    cx: ConnectionTo<Client>,
+    sid: SessionId,
+    call: ToolCallId,
+    ask: String,
+}
+
+impl Card {
+    fn close(&self, ok: bool, answer: &str) {
+        send_chunk(
+            &self.cx,
+            &self.sid,
+            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                self.call.clone(),
+                ToolCallUpdateFields::new()
+                    .status(if ok {
+                        ToolCallStatus::Completed
+                    } else {
+                        ToolCallStatus::Failed
+                    })
+                    .content(card_content(&self.ask, answer)),
+            )),
+        );
+    }
+}
+
 /// Encargo en vuelo. Si `ask` se suelta antes de acabar (el cliente MCP lo
-/// canceló o se fue), cancela el turno encargado; siempre cierra el encargo.
+/// canceló o se fue), cancela el turno encargado; siempre cierra el encargo
+/// y su tarjeta.
 struct Pending {
     north: North,
     d: Delegation,
     key: String,
     done: bool,
+    card: Option<Card>,
 }
 
 impl Pending {
-    fn new(north: &North, d: Delegation, key: &str) -> Pending {
-        north.track(key, d.child, true);
+    fn new(north: &North, d: Delegation, key: &str, card: Card) -> Pending {
+        if !north.track(key, d, true) {
+            north.handle.cancel_now(d.child);
+        }
         Pending {
             north: north.clone(),
             d,
             key: key.to_string(),
             done: false,
+            card: Some(card),
         }
     }
 
+    /// El turno encargado terminó: soltarlo ya no lo cancela.
     fn finish(&mut self) {
         self.done = true;
+    }
+
+    /// Cierra la tarjeta con la respuesta del encargado.
+    fn close(&mut self, ok: bool, answer: &str) {
+        if let Some(c) = self.card.take() {
+            c.close(ok, answer);
+        }
     }
 }
 
@@ -372,8 +412,12 @@ impl Drop for Pending {
         if !self.done {
             self.north.handle.cancel_now(self.d.child);
         }
+        // Abierta, quedaría girando en Zed para siempre.
+        if let Some(c) = self.card.take() {
+            c.close(false, "_(encargo cancelado)_");
+        }
         self.north.handle.undelegate(self.d);
-        self.north.track(&self.key, self.d.child, false);
+        self.north.track(&self.key, self.d, false);
     }
 }
 

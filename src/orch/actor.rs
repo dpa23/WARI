@@ -440,6 +440,9 @@ pub struct Delegation {
     pub ticket: u64,
     pub parent: AgentId,
     pub child: AgentId,
+    /// Número del turno encargado en `child` (el de su `diff`); 0 en una
+    /// espera (`park`).
+    pub turn: u32,
 }
 
 /// Un encargo en curso: `parent` espera a `child`. Con `turn`, el turno
@@ -947,7 +950,11 @@ impl State {
         }
         let p = self.agents.get(&parent).ok_or(OrchError::Unknown(parent))?;
         if p.stopping || p.state != AgentState::Running || !p.prompted {
-            return Err(OrchError::State(p.state));
+            // No `State`: ese error habla del estado del encargado.
+            return Err(OrchError::Delegation(format!(
+                "{} no está en pleno turno",
+                p.spec.name
+            )));
         }
         let c = self.agents.get(&child).ok_or(OrchError::Unknown(child))?;
         let (pname, cname) = (&p.spec.name, &c.spec.name);
@@ -980,7 +987,10 @@ impl State {
         if let Some(e) = c.usage.exceeded(&c.spec.budget) {
             return Err(OrchError::Budget(e));
         }
-        let d = self.add_edge(parent, child, true);
+        // En reposo y sin nada en cola: su próximo turno es el encargado.
+        let turn = c.usage.turns + 1;
+        let mut d = self.add_edge(parent, child, true);
+        d.turn = turn;
         if let Some(c) = self.agents.get_mut(&child) {
             c.pending.push_back(text);
         }
@@ -1018,6 +1028,7 @@ impl State {
             ticket,
             parent,
             child,
+            turn: 0,
         }
     }
 
@@ -1032,16 +1043,54 @@ impl State {
     /// espera a que `id` quede libre sigue esperando: ahora lo intentará.
     fn finish_delegations(&mut self, id: AgentId) {
         let mut parents = Vec::new();
+        let mut orphans = Vec::new();
         self.delegations.retain(|_, e| {
             if e.turn && e.child == id {
                 parents.push(e.parent);
                 false
+            } else if e.parent == id {
+                if e.turn {
+                    orphans.push(e.child);
+                }
+                false
             } else {
-                e.parent != id
+                true
             }
         });
         for p in parents {
             self.clock_on(p);
+        }
+        // Nadie espera ya esos turnos encargados: se cancelan.
+        for c in orphans {
+            let _ = self.cancel(c);
+        }
+    }
+
+    /// Devuelve lo que `name` tomó prestado a quien se lo prestó, si sigue en
+    /// su turno. Si un encargado de `name` lo tiene a su vez, pasa a debérselo
+    /// a ese prestamista: así vuelve a él aunque `name` acabe antes.
+    fn give_back(&mut self, name: &str, borrowed: Vec<(std::path::PathBuf, String)>) {
+        for (path, lender) in borrowed {
+            let mut relinked = false;
+            for b in self.agents.values_mut() {
+                for (p, l) in b.borrowed.iter_mut() {
+                    if *p == path && l == name {
+                        *l = lender.clone();
+                        relinked = true;
+                    }
+                }
+            }
+            if relinked {
+                continue;
+            }
+            if self
+                .agents
+                .values()
+                .any(|b| b.spec.name == lender && b.prompted && !b.stopping)
+            {
+                self.owners.release(name, &path);
+                let _ = self.owners.claim(&lender, &path);
+            }
         }
     }
 
@@ -1240,9 +1289,13 @@ impl State {
         if let Some(text) = warn {
             self.notice(id, NoticeKind::Error, text);
         }
-        if self.agents.get(&id).is_some_and(|a| a.cancel_pending) {
+        if let Some(a) = self.agents.get_mut(&id)
+            && a.cancel_pending
+        {
             // Cancelado mientras se tomaba la instantánea: el turno no llega
-            // a enviarse.
+            // a enviarse, pero se cierra como los demás (`turn_done` solo
+            // cierra turnos enviados).
+            a.prompted = true;
             self.turn_done(id, seq, TurnEnd::Cancelled);
             return;
         }
@@ -1701,16 +1754,7 @@ impl State {
         let stopping = a.stopping;
         let turn = a.usage.turns;
         self.owners.release_agent(&name);
-        // Lo prestado vuelve a su dueño si sigue en su turno.
-        for (path, owner) in borrowed {
-            if self
-                .agents
-                .values()
-                .any(|b| b.spec.name == owner && b.prompted && !b.stopping)
-            {
-                let _ = self.owners.claim(&owner, &path);
-            }
-        }
+        self.give_back(&name, borrowed);
         // Lo que el turno dejó en sus archivos pasa a ser "lo último escrito".
         if let Some(store) = &self.checkpoints
             && let Err(e) = store.seal(&name, turn)
@@ -1845,6 +1889,7 @@ impl State {
         a.running_since = None;
         let name = a.spec.name.clone();
         let driver = a.driver.take();
+        let borrowed = std::mem::take(&mut a.borrowed);
         if let Some(h) = a.launch.take() {
             // Soltar el lanzamiento suelta el proceso: su `Drop` mata al grupo.
             h.abort();
@@ -1853,6 +1898,9 @@ impl State {
         if !in_turn {
             self.owners.release_agent(&name);
         }
+        // Lo prestado vuelve ya: quien lo prestó deja de esperar ahora, y un
+        // agente que se para no reclama nada más.
+        self.give_back(&name, borrowed);
         self.set_state(id, AgentState::Stopped);
         self.finish_delegations(id);
         if let Some(d) = driver {

@@ -10,6 +10,7 @@ use agent_client_protocol::v1::schema::{
     PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     ResourceLink, SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
     SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, TextContent,
+    ToolCallStatus,
 };
 use agent_client_protocol::{ByteStreams, Client};
 use tokio::process::Command;
@@ -958,7 +959,11 @@ async fn un_agente_encarga_trabajo_a_otro_por_mcp() {
     let d = two_agents("encargo", 1);
     let t = session_with(
         &d,
-        &["ask --escribe a.txt eco2 write a.txt dos", "/wari status"],
+        &[
+            "ask --escribe a.txt eco2 write a.txt dos",
+            "ask eco2 hola",
+            "/wari status",
+        ],
         PermissionOptionKind::AllowOnce,
         false,
     )
@@ -976,10 +981,13 @@ async fn un_agente_encarga_trabajo_a_otro_por_mcp() {
     assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "dos");
     // El encargo se ve en Zed como una tarjeta.
     assert!(t.calls.iter().any(|c| c == "wari-ask-1"), "{:?}", t.calls);
+    // Un encargo que no cambia nada no informa los archivos de otro turno.
+    assert!(r[1].contains("respuesta de eco2:"), "{:?}", r[1]);
+    assert!(!r[1].contains("Archivos que cambió"), "{:?}", r[1]);
     assert!(
-        r[1].contains("echo.1 | Idle") && r[1].contains("eco2.1 | Idle"),
+        r[2].contains("echo.1 | Idle") && r[2].contains("eco2.1 | Idle"),
         "{:?}",
-        r[1]
+        r[2]
     );
 }
 
@@ -1003,25 +1011,40 @@ async fn el_principal_recibe_las_instrucciones_una_vez() {
     assert!(r[2].contains("instrucciones: ninguna"), "{:?}", r[2]);
 }
 
-#[tokio::test]
-async fn cancelar_en_zed_cancela_el_encargo() {
-    let d = two_agents("cancelar-encargo", 2);
+/// Manda `ask` en una sesión de dos ecos y lo cancela a los 1,5 s. Devuelve
+/// si la tarjeta del encargo ya estaba cerrada al llegar la respuesta al
+/// turno, y el `/wari status` de cuando `eco2` quedó en reposo.
+async fn cancel_mid_ask(name: &str, ask: &str) -> (bool, String) {
+    let d = two_agents(name, 2);
     let mut child = spawn_wari(&d);
     let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
     let chunks: Arc<Mutex<String>> = Arc::default();
     let sink = chunks.clone();
+    // La tarjeta del encargo quedó cerrada.
+    let card: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let card_sink = card.clone();
+    let mut result = (false, String::new());
     let r = tokio::time::timeout(
         Duration::from_secs(30),
         Client
             .v1()
             .on_receive_notification(
                 async move |n: SessionNotification, _cx| {
-                    if let SessionUpdate::AgentMessageChunk(ContentChunk {
-                        content: ContentBlock::Text(t),
-                        ..
-                    }) = n.update
-                    {
-                        sink.lock().unwrap().push_str(&t.text);
+                    match n.update {
+                        SessionUpdate::AgentMessageChunk(ContentChunk {
+                            content: ContentBlock::Text(t),
+                            ..
+                        }) => sink.lock().unwrap().push_str(&t.text),
+                        SessionUpdate::ToolCallUpdate(u)
+                            if &*u.tool_call_id.0 == "wari-ask-1"
+                                && matches!(
+                                    u.fields.status,
+                                    Some(ToolCallStatus::Failed | ToolCallStatus::Completed)
+                                ) =>
+                        {
+                            card_sink.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        _ => {}
                     }
                     Ok(())
                 },
@@ -1044,7 +1067,7 @@ async fn cancelar_en_zed_cancela_el_encargo() {
                             vec![ContentBlock::Text(TextContent::new(text.to_string()))],
                         )
                     };
-                    let long = cx.send_request(prompt("ask eco2 sleep 60000")).block_task();
+                    let long = cx.send_request(prompt(ask)).block_task();
                     tokio::pin!(long);
                     tokio::time::sleep(Duration::from_millis(1500)).await;
                     cx.send_notification(
@@ -1052,7 +1075,7 @@ async fn cancelar_en_zed_cancela_el_encargo() {
                     )?;
                     let r = (&mut long).await?;
                     assert_eq!(r.stop_reason, StopReason::Cancelled);
-                    // El encargado también paró: su turno de 60 s no sigue.
+                    result.0 = card.load(std::sync::atomic::Ordering::SeqCst);
                     let mut status = String::new();
                     for _ in 0..40 {
                         chunks.lock().unwrap().clear();
@@ -1063,7 +1086,7 @@ async fn cancelar_en_zed_cancela_el_encargo() {
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
-                    assert!(status.contains("eco2.1 | Idle"), "{status}");
+                    result.1 = status;
                     Ok(())
                 },
             ),
@@ -1071,4 +1094,23 @@ async fn cancelar_en_zed_cancela_el_encargo() {
     .await;
     r.expect("timeout").expect("sesión");
     let _ = child.kill().await;
+    result
+}
+
+#[tokio::test]
+async fn cancelar_en_zed_cancela_el_encargo() {
+    let (card, status) = cancel_mid_ask("cancelar-encargo", "ask eco2 sleep 60000").await;
+    // Zed recibe la tarjeta final antes que la respuesta al turno.
+    assert!(card);
+    // El encargado también paró: su turno de 60 s no sigue.
+    assert!(status.contains("eco2.1 | Idle"), "{status}");
+}
+
+#[tokio::test]
+async fn cancelar_espera_a_los_encargos_que_siguen_en_vuelo() {
+    // El principal no cancela su llamada MCP y el encargado tarda en parar:
+    // la respuesta a Zed espera a que se cierre la tarjeta.
+    let (card, status) = cancel_mid_ask("cancelar-sigue", "ask --sigue eco2 terco 2500").await;
+    assert!(card);
+    assert!(status.contains("eco2.1 | Idle"), "{status}");
 }

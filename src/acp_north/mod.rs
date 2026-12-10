@@ -42,6 +42,8 @@ use view::{AGENT_OPTION, Current};
 /// Cuánto debe durar una pausa para preguntar en Zed (si el turno acaba
 /// enseguida, no hay nada que decidir).
 const PAUSE_ASK_AFTER: std::time::Duration = std::time::Duration::from_millis(400);
+/// Cuánto espera un turno cancelado a que caigan sus encargos en vuelo.
+const ASK_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 use commands::Command;
 
 /// Cómo terminó el turno que se siguió en el chat.
@@ -65,8 +67,9 @@ struct Sess {
     mcp: Vec<McpServer>,
     /// Agente cuyo turno sigue el chat: a él va `session/cancel`.
     active: Option<AgentId>,
-    /// Encargados en vuelo (`ask`): `session/cancel` los cancela también.
-    asks: HashSet<AgentId>,
+    /// Encargos en vuelo (`ask`), por ticket, con su encargado:
+    /// `session/cancel` los cancela también.
+    asks: HashMap<u64, AgentId>,
     /// Hay un turno de chat en curso (`@agente` o pipeline).
     busy: bool,
     /// Zed canceló el turno en curso, quizá antes de que el agente tuviera id.
@@ -151,6 +154,14 @@ impl North {
                 .installed()
                 .iter()
                 .map(|p| p.name.clone())
+                // `auto` es una opción del selector y `wari`, sus comandos.
+                .filter(|n| {
+                    let reserved = n == view::AUTO || n == "wari";
+                    if reserved {
+                        eprintln!("wari: el perfil «{n}» usa un nombre reservado; se ignora");
+                    }
+                    !reserved
+                })
                 .collect::<Vec<_>>(),
         );
         let hub: Arc<Hub> = Arc::default();
@@ -199,6 +210,8 @@ impl North {
                 drop(st);
                 // Y el de WARI, con un token que dice quién llama.
                 if let (Some(server), Some(exe), Some(key)) = (setup_mcp.get(), &exe, key) {
+                    // Un servidor de Zed con el mismo nombre taparía al de WARI.
+                    mcp_servers.retain(|s| mcp_name(s) != Some("wari"));
                     // El del lanzamiento anterior de este agente ya no sirve.
                     server.revoke(|c| c.id == id);
                     let token = server.register(Caller {
@@ -423,7 +436,7 @@ impl North {
                             Some(s) if s.busy => {
                                 s.cancelled = true;
                                 s.cancel.notify_waiters();
-                                (s.active, s.asks.iter().copied().collect::<Vec<_>>())
+                                (s.active, s.asks.values().copied().collect::<Vec<_>>())
                             }
                             _ => (None, Vec::new()),
                         }
@@ -468,6 +481,7 @@ impl North {
                             }
                             Some(Ok(busy)) => {
                                 let stop = n.prompt(&cx2, &req.session_id, &key, cmd).await;
+                                n.drain_asks(&key).await;
                                 drop(busy);
                                 stop
                             }
@@ -771,6 +785,26 @@ impl North {
             .is_some_and(|s| s.cancelled)
     }
 
+    /// Espera, como mucho `ASK_DRAIN`, a que acaben los encargos en vuelo de
+    /// la sesión: Zed debe recibir sus tarjetas antes de la respuesta al
+    /// turno. Solo quedan tras una cancelación, y caen con ella.
+    async fn drain_asks(&self, key: &str) {
+        let deadline = tokio::time::Instant::now() + ASK_DRAIN;
+        while tokio::time::Instant::now() < deadline {
+            let empty = self
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sessions
+                .get(key)
+                .is_none_or(|s| s.asks.is_empty());
+            if empty {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// Reenvía a Zed lo que hace el agente hasta que termina su turno. Si el
     /// agente queda pausado (bucle, choque, `/wari pause`), pregunta en Zed si
     /// reanudarlo o cancelar el turno: mientras el turno sigue abierto el chat
@@ -1056,22 +1090,53 @@ fn settle_dialog(
 /// o recursos: pasan como enlace (o con su texto) para que el agente los lea;
 /// imágenes y audio se omiten.
 fn prompt_text(req: &PromptRequest) -> String {
-    req.prompt
+    // (es texto del autor, su forma en el mensaje)
+    let mut parts: Vec<(bool, String)> = req
+        .prompt
         .iter()
         .filter_map(|b| match b {
-            ContentBlock::Text(t) => Some(t.text.clone()),
-            ContentBlock::ResourceLink(l) => Some(format!("[{}]({})", l.name, l.uri)),
+            ContentBlock::Text(t) => Some((true, t.text.clone())),
+            ContentBlock::ResourceLink(l) => Some((false, format!("[{}]({})", l.name, l.uri))),
             ContentBlock::Resource(r) => match &r.resource {
                 EmbeddedResourceResource::TextResourceContents(t) => {
                     let f = fence(&t.text);
-                    Some(format!("\n[{}]\n{f}\n{}\n{f}\n", t.uri, t.text))
+                    Some((false, format!("\n[{}]\n{f}\n{}\n{f}\n", t.uri, t.text)))
                 }
                 _ => None,
             },
             _ => None,
         })
-        .collect::<Vec<_>>()
-        .join("")
+        .collect();
+    // Zed manda las menciones en el orden del mensaje. Si el autor adjuntó
+    // algo antes de un comando (`/agy …`, `@agy …`), el comando va delante
+    // para que se reconozca, y los adjuntos detrás.
+    if let Some(i) = parts.iter().position(|(text, _)| *text) {
+        let t = parts[i].1.trim_start();
+        if i > 0 && (t.starts_with('/') || t.starts_with('@')) {
+            let cmd = parts.remove(i);
+            parts.insert(0, (true, cmd.1.trim_start().to_string()));
+        }
+    }
+    let mut out = String::new();
+    for (_, p) in parts {
+        if !out.is_empty()
+            && !out.ends_with(char::is_whitespace)
+            && !p.starts_with(char::is_whitespace)
+        {
+            out.push(' ');
+        }
+        out.push_str(&p);
+    }
+    out
+}
+
+fn mcp_name(s: &McpServer) -> Option<&str> {
+    match s {
+        McpServer::Stdio(s) => Some(&s.name),
+        McpServer::Http(s) => Some(&s.name),
+        McpServer::Sse(s) => Some(&s.name),
+        _ => None,
+    }
 }
 
 /// Valla de bloque de código para `text`: más larga que cualquier racha de
@@ -1213,7 +1278,35 @@ pub async fn run_stdio() -> agent_client_protocol::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::fence;
+    use super::{ContentBlock, PromptRequest, SessionId, TextContent, fence, prompt_text};
+    use agent_client_protocol::v1::schema::ResourceLink;
+
+    fn prompt(blocks: Vec<ContentBlock>) -> String {
+        prompt_text(&PromptRequest::new(SessionId::from("s"), blocks))
+    }
+
+    #[test]
+    fn un_adjunto_antes_del_comando_va_detras() {
+        let link = || ContentBlock::ResourceLink(ResourceLink::new("a.rs", "file:///p/a.rs"));
+        let text = |t: &str| ContentBlock::Text(TextContent::new(t.to_string()));
+        assert_eq!(
+            prompt(vec![link(), text(" /agy explica")]),
+            "/agy explica [a.rs](file:///p/a.rs)"
+        );
+        assert_eq!(
+            prompt(vec![link(), text("@agy mira")]),
+            "@agy mira [a.rs](file:///p/a.rs)"
+        );
+        // Sin comando, el orden del mensaje se respeta; los bloques no se pegan.
+        assert_eq!(
+            prompt(vec![link(), text("explica"), link()]),
+            "[a.rs](file:///p/a.rs) explica [a.rs](file:///p/a.rs)"
+        );
+        assert_eq!(
+            prompt(vec![text("mira "), link()]),
+            "mira [a.rs](file:///p/a.rs)"
+        );
+    }
 
     #[test]
     fn la_valla_de_un_adjunto_es_mas_larga_que_sus_comillas() {
