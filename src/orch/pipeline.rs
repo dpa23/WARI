@@ -57,6 +57,16 @@ pub struct Step {
 }
 
 impl Step {
+    /// Presupuesto del paso: el suyo sin superar `outer` (el de la
+    /// configuración), porque un pipeline del proyecto no puede ampliar los
+    /// topes del usuario; sin uno propio, `outer`.
+    pub fn effective_budget(&self, outer: &BudgetConfig) -> crate::orch::Budget {
+        self.budget
+            .as_ref()
+            .map_or_else(|| outer.clone(), |b| b.within(outer))
+            .budget()
+    }
+
     /// Prompt con `{{prev}}` y `{{input}}` sustituidos, en una sola pasada:
     /// lo que traen `prev` e `input` no se vuelve a sustituir.
     pub fn render(&self, prev: &str, input: &str) -> String {
@@ -214,6 +224,34 @@ mod tests {
             s.render("dice {{input}}", "ENTRADA"),
             "{{ dice {{input}} | ENTRADA {{x}}"
         );
+    }
+
+    #[test]
+    fn un_paso_no_amplia_el_presupuesto_de_la_configuracion() {
+        let p = Pipeline::parse(
+            r#"{"name":"f","steps":[
+                {"name":"a","agent":"x","prompt":"p","budget":{"max_turns":999,"max_seconds":30}},
+                {"name":"b","agent":"x","prompt":"p","budget":{}},
+                {"name":"c","agent":"x","prompt":"p"}]}"#,
+            "x",
+        )
+        .unwrap();
+        let outer = BudgetConfig {
+            max_turns: Some(10),
+            max_tokens: Some(500),
+            max_seconds: None,
+        };
+        let b = p.steps[0].effective_budget(&outer);
+        assert_eq!(b.max_turns, Some(10), "no amplía");
+        assert_eq!(
+            b.max_active,
+            Some(std::time::Duration::from_secs(30)),
+            "sí endurece"
+        );
+        assert_eq!(b.max_tokens, Some(500), "hereda lo que no trae");
+        // Un presupuesto vacío no quita los topes.
+        assert_eq!(p.steps[1].effective_budget(&outer), outer.budget());
+        assert_eq!(p.steps[2].effective_budget(&outer), outer.budget());
     }
 
     const OK: &str = r#"{"name":"f","steps":[

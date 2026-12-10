@@ -117,6 +117,7 @@ Todo es opcional. Hay dos niveles:
 - `{{input}}` es lo que escribiste tras `/wari pipeline`; `{{prev}}`, la respuesta del paso anterior.
 - Con `manual` (por omisión) y `semi`, al terminar un paso que no es el último Zed pregunta si seguir, revertir el paso o parar. `auto` sigue sin preguntar y exige presupuesto.
 - `require`: la respuesta del paso debe contener ese texto para pasar.
+- El `budget` de un paso solo endurece los topes de la configuración, nunca los amplía: el pipeline es del proyecto.
 
 ## Agentes probados
 

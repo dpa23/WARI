@@ -40,6 +40,16 @@ impl BudgetConfig {
             max_active: self.max_seconds.map(Duration::from_secs),
         }
     }
+
+    /// Estos topes sin superar los de `outer`: lo que viene del proyecto
+    /// (su configuración o un paso de pipeline) solo endurece.
+    pub fn within(&self, outer: &BudgetConfig) -> BudgetConfig {
+        BudgetConfig {
+            max_turns: cap(outer.max_turns, self.max_turns),
+            max_tokens: cap(outer.max_tokens, self.max_tokens),
+            max_seconds: cap(outer.max_seconds, self.max_seconds),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -262,9 +272,7 @@ impl Config {
                 cfg.snapshots = s;
             }
             if let Some(b) = raw.budget {
-                cfg.budget.max_turns = cap(cfg.budget.max_turns, b.max_turns);
-                cfg.budget.max_tokens = cap(cfg.budget.max_tokens, b.max_tokens);
-                cfg.budget.max_seconds = cap(cfg.budget.max_seconds, b.max_seconds);
+                cfg.budget = b.within(&cfg.budget);
             }
             if let Some(p) = raw.permissions {
                 if p.strictness() >= cfg.permissions.strictness() {

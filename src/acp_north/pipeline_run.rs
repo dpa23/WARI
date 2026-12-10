@@ -78,11 +78,7 @@ impl North {
                 ),
                 profile: step.agent.clone(),
                 can_edit: true,
-                budget: step
-                    .budget
-                    .as_ref()
-                    .map(|b| b.budget())
-                    .unwrap_or_else(|| self.config.budget.budget()),
+                budget: step.effective_budget(&self.config.budget),
             };
             let mut rx = self.handle.subscribe();
             let id = match self.handle.submit(spec, step.render(&prev, &input)).await {
