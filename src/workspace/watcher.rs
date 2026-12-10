@@ -5,6 +5,9 @@
 //! para no gastar los watches del sistema en árboles enormes. Las carpetas
 //! nuevas se añaden al vuelo. También se ignoran los temporales `.wari-*`.
 //! Quién hizo el cambio no se decide aquí.
+//!
+//! En macOS, FSEvents arrastra «creado» en los eventos siguientes de un
+//! archivo recién creado; se corrige recordando de qué archivos ya se avisó.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -77,6 +80,28 @@ fn merge(old: ChangeKind, new: ChangeKind) -> Option<ChangeKind> {
         (Removed, Created) | (Modified, Created) => Some(Modified),
         (_, n) => Some(n),
     }
+}
+
+/// Como [`merge`], sabiendo si ya se avisó de que el archivo existe: entonces
+/// no era un temporal, y si se anulan, quedó borrado.
+fn merge_known(old: ChangeKind, new: ChangeKind, known: bool) -> Option<ChangeKind> {
+    merge(old, new).or(known.then_some(ChangeKind::Removed))
+}
+
+/// El tipo que se emite, y lo que se recuerda de él. FSEvents (macOS)
+/// arrastra «creado» en los eventos siguientes de un archivo recién creado:
+/// si ya se avisó de que existe, es una modificación.
+fn settle(known: &mut HashSet<PathBuf>, path: &Path, kind: ChangeKind) -> ChangeKind {
+    let kind = match kind {
+        ChangeKind::Created if known.contains(path) => ChangeKind::Modified,
+        k => k,
+    };
+    if kind == ChangeKind::Removed {
+        known.remove(path);
+    } else {
+        known.insert(path.to_path_buf());
+    }
+    kind
 }
 
 struct Pending {
@@ -183,10 +208,15 @@ fn run(
     stop: Arc<AtomicBool>,
 ) {
     let mut pending: HashMap<PathBuf, Pending> = HashMap::new();
-    let note = |pending: &mut HashMap<PathBuf, Pending>, path: PathBuf, kind: ChangeKind| {
+    // Archivos de los que se avisó que existen (y no se borraron después).
+    let mut known: HashSet<PathBuf> = HashSet::new();
+    let note = |pending: &mut HashMap<PathBuf, Pending>,
+                known: &HashSet<PathBuf>,
+                path: PathBuf,
+                kind: ChangeKind| {
         let now = Instant::now();
         match pending.get_mut(&path) {
-            Some(p) => match merge(p.kind, kind) {
+            Some(p) => match merge_known(p.kind, kind, known.contains(&path)) {
                 Some(k) => {
                     p.kind = k;
                     p.last = now;
@@ -226,7 +256,7 @@ fn run(
                                 match add_tree(&mut watcher, &root, &path, &mut watched, false) {
                                     Ok(files) => {
                                         for f in files {
-                                            note(&mut pending, f, ChangeKind::Created);
+                                            note(&mut pending, &known, f, ChangeKind::Created);
                                         }
                                     }
                                     Err(e) => {
@@ -251,7 +281,7 @@ fn run(
                         }
                         _ => {}
                     }
-                    note(&mut pending, path, kind);
+                    note(&mut pending, &known, path, kind);
                 }
             }
             Ok(Err(e)) => tracing::warn!(error = %e, "error del watcher"),
@@ -274,6 +304,7 @@ fn run(
             let Some(kind) = reconcile(&path, p.kind) else {
                 continue;
             };
+            let kind = settle(&mut known, &path, kind);
             let mut msg = Detected { path, kind };
             loop {
                 match tx.try_send(msg) {
@@ -389,6 +420,27 @@ mod tests {
         assert_eq!(merge(Removed, Created), Some(Modified));
         assert_eq!(merge(Modified, Removed), Some(Removed));
         assert_eq!(merge(Modified, Modified), Some(Modified));
+    }
+
+    /// Lo que FSEvents (macOS) manda para un archivo recién creado: «creado»
+    /// sigue en sus eventos siguientes.
+    #[test]
+    fn un_archivo_ya_avisado_no_vuelve_a_ser_creado_ni_temporal() {
+        use ChangeKind::*;
+        let f = Path::new("/p/a.txt");
+        let mut known = HashSet::new();
+        assert_eq!(settle(&mut known, f, Created), Created);
+        // La ráfaga siguiente trae creado y modificado: es una modificación.
+        let burst = merge_known(Created, Modified, known.contains(f)).unwrap();
+        assert_eq!(settle(&mut known, f, burst), Modified);
+        // El borrado trae creado y borrado: no es un temporal, es un borrado.
+        assert_eq!(merge_known(Created, Removed, true), Some(Removed));
+        assert_eq!(settle(&mut known, f, Removed), Removed);
+        assert!(!known.contains(f));
+        // Uno que nunca se avisó y aparece y desaparece sí es un temporal.
+        assert_eq!(merge_known(Created, Removed, false), None);
+        // Tras borrarse, volver a crearlo es crearlo.
+        assert_eq!(settle(&mut known, f, Created), Created);
     }
 
     #[tokio::test]
