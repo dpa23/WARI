@@ -60,6 +60,15 @@ enum Cmd {
         text: String,
         reply: Reply<()>,
     },
+    Delegate {
+        parent: AgentId,
+        child: AgentId,
+        text: String,
+        reply: Reply<Delegation>,
+    },
+    Undelegate {
+        ticket: u64,
+    },
     Pause {
         id: AgentId,
         reply: Reply<()>,
@@ -191,6 +200,30 @@ impl Handle {
         let text = text.into();
         self.call(|reply| Cmd::Prompt { id, text, reply }).await
     }
+    /// Encarga a `child`, en reposo, un turno con `text` de parte de `parent`,
+    /// que está en pleno turno y espera la respuesta (ver [`Delegation`]).
+    pub async fn delegate(
+        &self,
+        parent: AgentId,
+        child: AgentId,
+        text: impl Into<String>,
+    ) -> Result<Delegation, OrchError> {
+        let text = text.into();
+        self.call(|reply| Cmd::Delegate {
+            parent,
+            child,
+            text,
+            reply,
+        })
+        .await
+    }
+    /// Da por terminado un encargo, sin esperar. El supervisor lo cierra solo
+    /// cuando el turno encargado termina; esto hace falta si no llega a
+    /// terminar (se canceló en la cola, falló el lanzamiento) o si quien lo
+    /// esperaba deja de esperar.
+    pub fn undelegate(&self, d: Delegation) {
+        let _ = self.tx.send(Cmd::Undelegate { ticket: d.ticket });
+    }
     pub async fn pause(&self, id: AgentId) -> Result<(), OrchError> {
         self.call(|reply| Cmd::Pause { id, reply }).await
     }
@@ -303,6 +336,9 @@ struct Agent {
     exceeded: bool,
     /// Cómo terminó el último turno.
     last_end: Option<TurnEnd>,
+    /// Archivos que tomó en este turno de quien espera su encargo, con su
+    /// dueño: vuelven a él al terminar.
+    borrowed: Vec<(std::path::PathBuf, String)>,
 }
 
 /// Cómo se entera el supervisor de que un agente toca un archivo.
@@ -312,6 +348,24 @@ enum Touch<'a> {
     Reported,
     /// Pide escribir `content` por `fs/write_text_file`.
     Gate(&'a [u8]),
+}
+
+/// Encargos anidados como mucho: el autor habla con A, A encarga a B, B a C
+/// y C a D.
+pub const MAX_DEPTH: usize = 3;
+
+/// Un encargo: `parent`, en pleno turno, espera a que `child` haga uno.
+///
+/// Mientras espera, `parent` no ocupa cupo (el encargo pasa delante en la
+/// cola) y su reloj de presupuesto no corre. Al terminar el encargo vuelve a
+/// ocupar su cupo, aunque se pase del máximo un momento: esperar lo dejaría
+/// colgado a mitad de turno. `child` puede editar los archivos de quien lo
+/// espera (o espera a quien lo espera); vuelven a su dueño al acabar el turno.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delegation {
+    pub ticket: u64,
+    pub parent: AgentId,
+    pub child: AgentId,
 }
 
 /// Permiso de escritura concedido por la puerta.
@@ -464,6 +518,8 @@ impl Supervisor {
             }),
             rebase_gen: Arc::default(),
             closing: false,
+            delegations: HashMap::new(),
+            next_ticket: 1,
         };
         tokio::spawn(state.run(rx));
         handle
@@ -486,6 +542,9 @@ struct State {
     /// justo antes de que git lea el disco, para saber cuáles ya incluye.
     rebase_gen: Arc<std::sync::atomic::AtomicU64>,
     closing: bool,
+    /// Encargos en curso: ticket → (quien espera, encargado).
+    delegations: HashMap<u64, (AgentId, AgentId)>,
+    next_ticket: u64,
 }
 
 impl State {
@@ -522,8 +581,32 @@ impl State {
         self.emit(Update::Notice { id, kind, text });
     }
 
+    /// Cupos ocupados: quien espera un encargo cede el suyo.
     fn active_slots(&self) -> usize {
-        self.agents.values().filter(|a| a.slot).count()
+        self.agents
+            .iter()
+            .filter(|(id, a)| a.slot && !self.waiting(**id))
+            .count()
+    }
+
+    /// `id` espera la respuesta de algún encargo.
+    fn waiting(&self, id: AgentId) -> bool {
+        self.delegations.values().any(|(p, _)| *p == id)
+    }
+
+    /// Quienes esperan a `id`: quien le encargó el turno, quien encargó el de
+    /// ese, etc.
+    fn ancestors(&self, id: AgentId) -> Vec<AgentId> {
+        let mut out = Vec::new();
+        let mut cur = id;
+        while let Some((p, _)) = self.delegations.values().find(|(_, c)| *c == cur) {
+            if *p == id || out.contains(p) {
+                break;
+            }
+            out.push(*p);
+            cur = *p;
+        }
+        out
     }
 
     fn handle(&mut self, cmd: Cmd) {
@@ -541,6 +624,15 @@ impl State {
             Cmd::Prompt { id, text, reply } => {
                 let _ = reply.send(self.prompt(id, text));
             }
+            Cmd::Delegate {
+                parent,
+                child,
+                text,
+                reply,
+            } => {
+                let _ = reply.send(self.delegate(parent, child, text));
+            }
+            Cmd::Undelegate { ticket } => self.undelegate(ticket),
             Cmd::Pause { id, reply } => {
                 let _ = reply.send(self.pause(id, None));
             }
@@ -670,6 +762,7 @@ impl State {
             conflicts: Default::default(),
             exceeded: false,
             last_end: None,
+            borrowed: Vec::new(),
         };
         self.agents.insert(id, agent);
         self.emit(Update::State { id, state });
@@ -717,6 +810,112 @@ impl State {
                 Ok(())
             }
             s => Err(OrchError::State(s)),
+        }
+    }
+
+    fn delegate(
+        &mut self,
+        parent: AgentId,
+        child: AgentId,
+        text: String,
+    ) -> Result<Delegation, OrchError> {
+        if self.closing {
+            return Err(OrchError::Closed);
+        }
+        let p = self.agents.get(&parent).ok_or(OrchError::Unknown(parent))?;
+        if p.stopping || p.state != AgentState::Running || !p.prompted {
+            return Err(OrchError::State(p.state));
+        }
+        let pname = p.spec.name.clone();
+        let c = self.agents.get(&child).ok_or(OrchError::Unknown(child))?;
+        let cname = c.spec.name.clone();
+        let chain = self.ancestors(parent);
+        if child == parent || chain.contains(&child) {
+            return Err(OrchError::Delegation(format!(
+                "{cname} espera la respuesta de {pname}: el encargo sería un ciclo"
+            )));
+        }
+        if chain.len() >= MAX_DEPTH {
+            return Err(OrchError::Delegation(format!(
+                "{pname} ya está a {} encargos del autor; el máximo es {MAX_DEPTH}",
+                chain.len()
+            )));
+        }
+        if c.stopping || c.state != AgentState::Idle {
+            return Err(OrchError::State(c.state));
+        }
+        if let Some(e) = c.usage.exceeded(&c.spec.budget) {
+            return Err(OrchError::Budget(e));
+        }
+        let was_waiting = self.waiting(parent);
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.delegations.insert(ticket, (parent, child));
+        if !was_waiting {
+            self.clock_off(parent);
+        }
+        if let Some(c) = self.agents.get_mut(&child) {
+            c.pending.push_back(text);
+        }
+        // Pasa delante: es parte de un turno que ya corre.
+        self.queue.push_front(child);
+        self.set_state(child, AgentState::Queued);
+        self.pump();
+        Ok(Delegation {
+            ticket,
+            parent,
+            child,
+        })
+    }
+
+    fn undelegate(&mut self, ticket: u64) {
+        if let Some((parent, _)) = self.delegations.remove(&ticket) {
+            self.clock_on(parent);
+        }
+    }
+
+    /// Cierra los encargos de `id`: el que hacía (quien lo esperaba vuelve a
+    /// ocupar su cupo) y los que esperaba (su turno acabó).
+    fn finish_delegations(&mut self, id: AgentId) {
+        let mut parents = Vec::new();
+        self.delegations.retain(|_, (p, c)| {
+            if *c == id {
+                parents.push(*p);
+                false
+            } else {
+                *p != id
+            }
+        });
+        for p in parents {
+            self.clock_on(p);
+        }
+    }
+
+    /// Para el reloj de presupuesto de `id` (espera un encargo).
+    fn clock_off(&mut self, id: AgentId) {
+        if let Some(a) = self.agents.get_mut(&id)
+            && let Some(since) = a.running_since.take()
+        {
+            a.usage.active += since.elapsed();
+        }
+    }
+
+    /// Vuelve a correr el reloj de `id` si su turno sigue corriendo y no
+    /// espera a nadie.
+    fn clock_on(&mut self, id: AgentId) {
+        if self.waiting(id) {
+            return;
+        }
+        let Some(a) = self.agents.get_mut(&id) else {
+            return;
+        };
+        if a.state != AgentState::Running || a.stopping || a.running_since.is_some() {
+            return;
+        }
+        a.running_since = Some(Instant::now());
+        let (seq, left) = (a.seq, a.usage.time_left(&a.spec.budget));
+        if let Some(left) = left {
+            self.arm_timer(id, seq, left);
         }
     }
 
@@ -791,6 +990,7 @@ impl State {
                 a.note = Some(e.clone());
                 self.notice(id, NoticeKind::Error, format!("no se pudo lanzar: {e}"));
                 self.set_state(id, AgentState::Failed);
+                self.finish_delegations(id);
                 self.pump();
             }
         }
@@ -812,6 +1012,7 @@ impl State {
         a.cancel_pending = false;
         a.rebase.clear();
         a.conflicts.clear();
+        a.borrowed.clear();
         a.exceeded = false;
         let seq = a.seq;
         let left = a.usage.time_left(&a.spec.budget);
@@ -1001,12 +1202,9 @@ impl State {
         if let Some(d) = &a.driver {
             let _ = d.resume();
         }
-        a.running_since = Some(Instant::now());
-        let (seq, left) = (a.seq, a.usage.time_left(&a.spec.budget));
         self.set_state(id, AgentState::Running);
-        if let Some(left) = left {
-            self.arm_timer(id, seq, left);
-        }
+        // Si espera un encargo, su reloj sigue parado.
+        self.clock_on(id);
     }
 
     fn event(&mut self, id: AgentId, seq: u64, event: TurnEvent) {
@@ -1124,7 +1322,26 @@ impl State {
             .get(&*key.to_string_lossy())
             .map(|(_, p)| p.clone());
         let already_mine = self.owners.owner_of(&key) == Some(name.as_str());
+        let mut lent_by = None;
         if let Err(c) = self.owners.claim(&name, &key) {
+            // Quien espera este encargo le presta sus archivos.
+            let lender = self
+                .ancestors(id)
+                .into_iter()
+                .any(|p| self.agents.get(&p).is_some_and(|b| b.spec.name == c.owner));
+            if lender {
+                self.owners.release(&c.owner, &key);
+                if self.owners.claim(&name, &key).is_ok() {
+                    if let Some(a) = self.agents.get_mut(&id) {
+                        a.borrowed.push((key.clone(), c.owner.clone()));
+                    }
+                    lent_by = Some(c.owner.clone());
+                }
+            }
+        }
+        if lent_by.is_none()
+            && let Err(c) = self.owners.claim(&name, &key)
+        {
             let text = format!(
                 "choque: {name} quiere editar {} pero es de {}; pausado",
                 c.path.display(),
@@ -1155,6 +1372,12 @@ impl State {
             if let Err(e) = store.save_from(&name, turn, &abs, base) {
                 if !already_mine {
                     self.owners.release(&name, &key);
+                    if let Some(owner) = &lent_by {
+                        let _ = self.owners.claim(owner, &key);
+                        if let Some(a) = self.agents.get_mut(&id) {
+                            a.borrowed.pop();
+                        }
+                    }
                 }
                 return Err(format!("checkpoint: {e}"));
             }
@@ -1314,6 +1537,7 @@ impl State {
         }
         a.slot = false;
         let name = a.spec.name.clone();
+        let borrowed = std::mem::take(&mut a.borrowed);
         let can_edit = a.spec.can_edit;
         let looped = if matches!(end, TurnEnd::Completed) {
             a.detector.note_turn_end(can_edit)
@@ -1323,6 +1547,16 @@ impl State {
         let stopping = a.stopping;
         let turn = a.usage.turns;
         self.owners.release_agent(&name);
+        // Lo prestado vuelve a su dueño si sigue en su turno.
+        for (path, owner) in borrowed {
+            if self
+                .agents
+                .values()
+                .any(|b| b.spec.name == owner && b.prompted && !b.stopping)
+            {
+                let _ = self.owners.claim(&owner, &path);
+            }
+        }
         // Lo que el turno dejó en sus archivos pasa a ser "lo último escrito".
         if let Some(store) = &self.checkpoints
             && let Err(e) = store.seal(&name, turn)
@@ -1369,6 +1603,8 @@ impl State {
             };
             self.set_state(id, state);
         }
+        // Antes de repartir: quien esperaba este turno recupera su cupo.
+        self.finish_delegations(id);
         self.pump();
     }
 
@@ -1394,13 +1630,10 @@ impl State {
         }
         let driver = a.driver.clone().ok_or(OrchError::State(a.state))?;
         driver.resume().map_err(OrchError::Launch)?;
-        a.running_since = Some(Instant::now());
         a.note = None;
-        let (seq, left) = (a.seq, a.usage.time_left(&a.spec.budget));
         self.set_state(id, AgentState::Running);
-        if let Some(left) = left {
-            self.arm_timer(id, seq, left);
-        }
+        // Si espera un encargo, su reloj sigue parado.
+        self.clock_on(id);
         Ok(())
     }
 
@@ -1426,6 +1659,7 @@ impl State {
                 }
                 self.queue.retain(|q| *q != id);
                 self.set_state(id, AgentState::Idle);
+                self.finish_delegations(id);
                 self.pump();
                 Ok(())
             }
@@ -1459,6 +1693,7 @@ impl State {
             self.owners.release_agent(&name);
         }
         self.set_state(id, AgentState::Stopped);
+        self.finish_delegations(id);
         if let Some(d) = driver {
             let tx = self.tx.clone();
             tokio::spawn(async move {

@@ -1158,3 +1158,111 @@ async fn un_lanzamiento_sin_cupo_no_arranca_su_turno_al_terminar() {
     assert_eq!(l.probes.lock().unwrap()[0].turns.load(Ordering::SeqCst), 0);
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn un_encargo_cede_el_cupo_del_padre_y_pasa_delante() {
+    let (h, l) = sup(vec![], 1);
+    let p = h.submit(spec("p"), "x").await.unwrap();
+    until(&h, p, AgentState::Running).await;
+    let c = h.start(spec("c")).await.unwrap();
+    let q = h.submit(spec("q"), "x").await.unwrap();
+    assert_eq!(state_of(&h, q).await, AgentState::Queued);
+    let d = h.delegate(p, c, "ayuda").await.unwrap();
+    assert_eq!((d.parent, d.child), (p, c));
+    // Con cupo 1, el encargo corre: el padre que espera cede el suyo, y el
+    // encargo pasa delante de `q`.
+    until(&h, c, AgentState::Running).await;
+    assert_eq!(state_of(&h, q).await, AgentState::Queued);
+    assert_eq!(state_of(&h, p).await, AgentState::Running);
+    // Al terminar el encargo, el padre recupera su cupo antes que la cola.
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, c, AgentState::Idle).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(state_of(&h, q).await, AgentState::Queued);
+    // Cerrar un encargo ya cerrado no cambia nada.
+    h.undelegate(d);
+    l.probes.lock().unwrap()[0].release.notify_one();
+    until(&h, q, AgentState::Running).await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn el_encargado_edita_los_archivos_de_quien_espera() {
+    let edit = TurnEvent::Edit {
+        path: "src/x.rs".into(),
+    };
+    let (h, l) = sup(vec![edit], 2);
+    let p = h.submit(spec("p"), "x").await.unwrap();
+    until(&h, p, AgentState::Running).await;
+    let c = h.start(spec("c")).await.unwrap();
+    h.delegate(p, c, "arregla x").await.unwrap();
+    until(&h, c, AgentState::Running).await;
+    // Sin préstamo, el choque lo pausaría.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(state_of(&h, c).await, AgentState::Running);
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, c, AgentState::Idle).await;
+    // El archivo volvió a `p`: otro agente choca con él.
+    let q = h.submit(spec("q"), "x").await.unwrap();
+    until(&h, q, AgentState::Paused).await;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn los_encargos_en_ciclo_o_demasiado_hondos_se_rechazan() {
+    let (h, _l) = sup(vec![], 5);
+    let a = h.submit(spec("a"), "x").await.unwrap();
+    until(&h, a, AgentState::Running).await;
+    let mut ids = Vec::new();
+    for n in ["b", "c", "d", "e"] {
+        ids.push(h.start(spec(n)).await.unwrap());
+    }
+    let (b, c, d, e) = (ids[0], ids[1], ids[2], ids[3]);
+    h.delegate(a, b, "1").await.unwrap();
+    until(&h, b, AgentState::Running).await;
+    // Ocupado: el encargo tendría que esperar.
+    assert_eq!(
+        h.delegate(a, b, "otra vez").await,
+        Err(OrchError::State(AgentState::Running))
+    );
+    // `a` espera a `b`: que `b` le encargue algo a `a` sería un ciclo.
+    assert!(matches!(
+        h.delegate(b, a, "vuelta").await,
+        Err(OrchError::Delegation(_))
+    ));
+    assert!(matches!(
+        h.delegate(b, b, "a mí").await,
+        Err(OrchError::Delegation(_))
+    ));
+    h.delegate(b, c, "2").await.unwrap();
+    until(&h, c, AgentState::Running).await;
+    h.delegate(c, d, "3").await.unwrap();
+    until(&h, d, AgentState::Running).await;
+    // `d` ya está a tres encargos del autor.
+    assert!(matches!(
+        h.delegate(d, e, "4").await,
+        Err(OrchError::Delegation(_))
+    ));
+    assert_eq!(state_of(&h, e).await, AgentState::Idle);
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_reloj_del_padre_no_corre_mientras_espera() {
+    let (h, l) = sup(vec![], 2);
+    let mut s = spec("p");
+    s.budget.max_active = Some(Duration::from_secs(10));
+    let p = h.submit(s, "x").await.unwrap();
+    until(&h, p, AgentState::Running).await;
+    let c = h.start(spec("c")).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    h.delegate(p, c, "tarda").await.unwrap();
+    until(&h, c, AgentState::Running).await;
+    tokio::time::sleep(Duration::from_secs(60)).await; // esperando no cuenta
+    assert_eq!(state_of(&h, p).await, AgentState::Running);
+    l.probes.lock().unwrap()[1].release.notify_one();
+    until(&h, c, AgentState::Idle).await;
+    tokio::time::sleep(Duration::from_secs(5)).await; // 6 + 5 > 10
+    until(&h, p, AgentState::Idle).await;
+    h.shutdown().await;
+}

@@ -13,7 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-pub use actor::{Gate, Grant, Handle, Supervisor, SupervisorConfig};
+pub use actor::{Delegation, Gate, Grant, Handle, MAX_DEPTH, Supervisor, SupervisorConfig};
 pub use budget::{Budget, Exceeded, Usage};
 pub use loop_detect::{LoopKind, LoopLimits};
 
@@ -164,4 +164,6 @@ pub enum OrchError {
     Launch(String),
     #[error("presupuesto agotado: {0}")]
     Budget(Exceeded),
+    #[error("encargo imposible: {0}")]
+    Delegation(String),
 }
