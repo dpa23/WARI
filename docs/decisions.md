@@ -307,6 +307,22 @@ El autor probó R0–R7 en Zed: un supervisor con `@` manual no era lo que busca
 - **Instrucciones.** Van como `systemPrompt` (modo `append`) si el hijo lo admite (claude-agent-acp). Si no, delante de su primer mensaje que no sea un comando `/`.
 - Probado con claude-agent-acp 0.116.0 real: `/claude /usage` devuelve su informe de uso a través de WARI.
 
+## 2026-12-10 · R9 y R10: agentes que se hablan y modo auto
+- **MCP por stdio con un puente.** Todos los agentes ACP admiten servidores MCP `stdio`; `http` no siempre (agy y opencode, sí; otros, no se sabe), y el transporte `acp` de claude-agent-acp es inestable y solo suyo. WARI pasa a cada hijo `wari mcp` (el mismo ejecutable) con `WARI_MCP_ADDR` y `WARI_MCP_TOKEN` en su entorno. El puente es un relé de bytes hacia el servidor del norte, en `127.0.0.1` con un puerto libre. El token (128 bits, de `RandomState`, que se siembra del sistema) dice qué agente llama y en qué sesión de Zed. El puente vive en el grupo de procesos del hijo y muere con él.
+- **Sin la feature `net` de tokio.** Añadiría `socket2`. El servidor usa `std::net`: un hilo acepta y cada conexión lleva dos hilos (lector y escritor). Hay una conexión por agente hijo, así que son pocos.
+- **Lo escribió agy.** El servidor, el puente y el cliente MCP del eco los escribió agy (Gemini 4 Carbon, en herdr, en modo auto) con una especificación de Claude, mientras Claude no tenía cuota. Claude lo revisó antes de integrarlo.
+- **`ask` espera la respuesta.** No hay `wait`: Claude Code lanza varias llamadas a la vez, y las llamadas largas mandan progreso. El encargo es un turno de la instancia del agente en esa sesión de Zed, la misma con la que habla el autor. Si está ocupada, el encargo espera hasta 10 minutos; si murió, se relanza una vez.
+- **Supervisor (`Handle::delegate`).**
+  - Quien espera cede su cupo: si no, con `max_active` 1 el encargo no correría nunca. El encargo pasa delante en la cola porque es parte de un turno que ya corre.
+  - El reloj de presupuesto de quien espera no corre.
+  - Al acabar el turno encargado, el supervisor cierra el encargo antes de repartir cupos, y quien esperaba recupera el suyo aunque se pase un momento de `max_active`: esperar dejaría al agente colgado a mitad de turno.
+  - El encargado puede editar los archivos de quien lo espera, directa o indirectamente: la propiedad pasa a él y vuelve a su dueño al acabar su turno. Sin esto, el caso típico («escribe esto, que agy lo revise y lo arregle») chocaría.
+  - Un ciclo o más de 3 niveles es un error, no una espera, porque quedaría bloqueado para siempre.
+- **Tarjetas.** Un encargo se ve en Zed como `ToolCall` de tipo `other`, titulado «claude → opencode: <primera línea>». Su contenido es el encargo y el texto del encargado, que se refresca cada 300 ms: el texto de dos encargos a la vez no se mezcla en el chat. Las herramientas del encargado, sus permisos y sus pausas se ven y se preguntan como las de cualquier agente.
+- **Cancelar.** `session/cancel` cancela al agente del chat y a los encargados en vuelo de la sesión. Si el cliente MCP cancela la llamada o se desconecta, el futuro de `ask` se suelta y su guarda cancela el turno encargado y cierra el encargo.
+- **Modo auto (R10).** El principal recibe instrucciones con los demás agentes, su descripción y cuándo usar `ask`. Van como prompt de sistema si el hijo lo admite y, si no, delante de su primer mensaje que no sea un comando. Las `instructions` del servidor MCP explican `ask` a todos.
+- **Prueba real:** en modo auto, claude-agent-acp 0.116.0 encontró `wari: ask` (con su `ToolSearch`), se lo encargó a opencode y contestó con su resultado. Zed mostró la tarjeta «claude → opencode: Calcula 17*23…». Al cerrar no quedó ningún proceso.
+
 ## 2026-12-09 · Revisiones cruzadas y CI
 - Siete revisiones de agy (Gemini 4 en herdr; las seis primeras en modo plan). Cada hallazgo se verificó en el código antes de aplicarlo.
   - **Tercera ronda:** ruta degradada de `proc`, cancelación en gates y durante el lanzamiento, tokens por turno, carpetas nuevas en `fs/write_text_file`.

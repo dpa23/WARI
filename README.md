@@ -6,6 +6,9 @@ Orquestador de agentes ACP para [Zed](https://zed.dev), escrito en Rust. `wari a
 
 ## Qué añade a Zed
 
+- **Modo auto.** Escribes como a un solo agente; el principal (claude, si está instalado) reparte el trabajo entre los demás cuando conviene.
+- **Agentes que se hablan.** Cada agente recibe el servidor MCP `wari`, con `ask` para encargar un turno a otro agente y recibir su respuesta y los archivos que cambió, y `agents` para ver quién hay. En Zed, cada encargo es una tarjeta «claude → opencode: …» con lo que va respondiendo el encargado.
+- **El harness entero de cada agente.** Sus comandos `/` (`/usage`, `/model`…), sus opciones de modelo, esfuerzo, velocidad y modo, y sus herramientas, desde el chat de WARI.
 - **Procesos bajo control.** Cada agente corre en su propio grupo de procesos, con pausa real (`SIGSTOP`) y cierre escalonado. No quedan huérfanos aunque WARI o Zed mueran de golpe.
 - **Cupo y cola.** Como máximo `max_active` agentes trabajan a la vez (2 por omisión); el resto espera en cola.
 - **Presupuestos** de turnos, tokens y tiempo por agente. Al agotarse, el agente se detiene y avisa.
@@ -19,7 +22,7 @@ Orquestador de agentes ACP para [Zed](https://zed.dev), escrito en Rust. `wari a
 - Linux. macOS compila y pasa la CI, con una recolección de procesos degradada (ver límites); en Windows solo compila.
 - Rust 1.88 o posterior para compilar.
 - Zed con agentes externos (ACP).
-- Al menos un agente ACP instalado y con sesión iniciada: `opencode`, `agy`, `claude-agent-acp` o `codex-acp`. `/wari agents` muestra cuáles encuentra en el `PATH`.
+- Al menos un agente ACP instalado y con sesión iniciada: `opencode`, `agy`, `claude-agent-acp` o `codex-acp`. WARI los busca en el `PATH` y entre los agentes que Zed ya descargó de su registro (por ejemplo, claude-agent-acp). `/wari agents` muestra cuáles encuentra.
 - `git` (recomendado): sin él, revertir lo que un agente escribe por su cuenta no es fiable.
 
 ## Instalación
@@ -49,13 +52,16 @@ Después abre el panel de agentes, crea un hilo nuevo y elige **wari**. WARI sup
 
 ## Uso
 
-En el chat del hilo de WARI:
+En el chat del hilo de WARI, un mensaje sin destino va al agente del selector **Agente** (junto al de modo de Zed). Por omisión es **Auto**: el agente principal recibe el mensaje y encarga partes a los demás con `ask`. Tras el selector, Zed muestra las opciones del agente actual (modelo, esfuerzo, velocidad, su propio modo), y su menú `/` incluye los comandos de ese agente.
 
 | Escribe | Qué hace |
 |---|---|
-| `@opencode texto` | Manda el texto a ese agente; lo crea si no existe. Sin `@`, va al último agente. |
+| `texto` | Al agente actual (en Auto, al principal). |
+| `/claude texto` o `@claude texto` | A ese agente; lo crea si no existe. `/claude /usage` le pasa su comando tal cual. |
+| `/usage`, `/model`… | Al agente actual, tal cual. |
+| `/wari use <agente\|auto>` | Cambia el agente actual (lo mismo que el selector). |
 | `/wari status` | Estado, turnos, tokens y tiempo de cada agente. |
-| `/wari agents` | Perfiles instalados. |
+| `/wari agents` | Perfiles instalados y quién es el principal. |
 | `/wari pause N` · `/wari resume N` · `/wari stop N` | Controla al agente N. |
 | `/wari diff N [turno]` | Archivos que cambió el agente N (último turno por omisión). |
 | `/wari revert N [turno] [--force]` | Deshace lo que escribió. Sin `--force`, se niega si alguien más cambió esos archivos después. |
@@ -65,8 +71,9 @@ En el chat del hilo de WARI:
 Ejemplo:
 
 ```text
-@opencode añade validación de correo al formulario de alta
-@agy revisa lo que cambió opencode y dime si falta algún caso
+añade validación de correo al formulario de alta y pide a agy que lo revise
+/claude /usage
+/opencode explica src/auth.rs
 /wari status
 /wari diff 1
 /wari revert 1
@@ -95,11 +102,11 @@ Todo es opcional. Hay dos niveles:
 | Campo | Por omisión | Significado |
 |---|---|---|
 | `max_active` | `2` | Agentes trabajando a la vez. |
-| `default_agent` | el primero instalado | Agente para el texto sin `@` en una sesión nueva. |
+| `default_agent` | claude, codex, opencode, agy o cursor (el primero instalado) | Agente principal del modo auto. |
 | `permissions` | `forward` | Permisos de los agentes: `forward` (se preguntan en Zed), `allow` (solo en configuración de usuario) o `deny` (se rechazan). |
 | `snapshots` | `true` | Instantánea git al empezar cada turno. |
 | `budget` | sin límites | Topes por agente: turnos, tokens y segundos de trabajo. |
-| `agents` | — | Perfiles extra o que reemplazan a los integrados (`opencode`, `agy`, `claude`, `codex`); solo en configuración de usuario. |
+| `agents` | — | Perfiles extra o que reemplazan a los integrados (`opencode`, `agy`, `claude`, `codex`), con `description` opcional: la leen el selector y los demás agentes al repartir. Solo en configuración de usuario. |
 
 ### Pipelines
 
@@ -126,6 +133,7 @@ Todo es opcional. Hay dos niveles:
 |---|---|---|
 | opencode 2.0.18 | Escribe el archivo y después llama a `fs/write_text_file` con el mismo contenido. | Editar, `diff` y `revert` funcionan. |
 | agy 1.5.27 | No usa `fs/*`: lee y escribe por su cuenta e informa la ruta en sus herramientas. | Editar, `diff` y `revert` funcionan (en un repositorio git). |
+| claude-agent-acp 0.116.0 (del registro de Zed) | Prompt de sistema; MCP por stdio. | `/claude /usage`; en modo auto encarga a opencode con `ask` y usa su respuesta. |
 
 El tráfico real, saneado, está en `testdata/acp/`.
 
@@ -138,6 +146,9 @@ El tráfico real, saneado, está en `testdata/acp/`.
 - En macOS el agente se recolecta antes de limpiar su grupo de procesos. En teoría, otro proceso podría reutilizar ese identificador de grupo en ese instante, pero en la práctica no ocurre.
 - No se ofrece `terminal` a los agentes: ejecutan sus comandos por su cuenta.
 - No hay worktrees por agente: el aislamiento entre agentes concurrentes lo dan la propiedad de archivos y los checkpoints.
+- Hay una instancia de cada agente por sesión: un encargo a un agente ocupado espera a que termine (hasta 10 minutos). Encargar a quien espera tu respuesta (un ciclo) o anidar más de 3 encargos es un error.
+- Mientras espera un encargo, un agente cede su cupo; al volver lo recupera aunque se pase un momento de `max_active`.
+- El servidor MCP escucha en `127.0.0.1` con un puerto libre; cada agente se identifica con un token propio de 128 bits.
 
 ## Desarrollo
 

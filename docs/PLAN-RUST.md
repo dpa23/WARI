@@ -2,7 +2,7 @@
 
 Plan de ingeniería. Sustituye la versión didáctica anterior. El Go queda congelado en el tag `v0-go-tui` y es la referencia de comportamiento (`git show v0-go-tui:internal/proc/proc_unix.go`).
 
-**Estado (2026-12-09):** R0–R7 terminadas; detalle en `docs/progress.md`. El autor las probó en Zed y pidió más: R8–R10 (abajo). Desviaciones respecto de este plan, con su motivo en `docs/decisions.md`:
+**Estado (2026-12-10):** R0–R10 terminadas; detalle en `docs/progress.md`. Tras probar R0–R7 en Zed, el autor pidió más: R8–R10 (abajo). Desviaciones respecto de este plan, con su motivo en `docs/decisions.md`:
 - Se añadieron instantáneas git por turno: los agentes reales escriben por su cuenta.
 - El watcher (`notify`) no está conectado.
 - No se ofrece `terminal` a los hijos.
@@ -95,8 +95,8 @@ Tras probar R0–R7, el autor pidió el harness entero de cada agente (comandos 
   - El puente vive en el grupo de procesos del hijo y muere con él.
 - **Servidor MCP del norte:** JSON-RPC 2.0, sin dependencias nuevas. Herramientas:
   - `agents`: agentes, descripción y estado en esta sesión.
-  - `ask(agent, message, wait_seconds?)`: un turno del otro agente en la misma sesión de Zed. Devuelve su texto y los archivos que cambió. Si no acaba a tiempo, devuelve un número para `wait`.
-  - `wait(ticket, wait_seconds?)`.
+  - `ask(agent, message)`: un turno del otro agente en la misma sesión de Zed. Espera y devuelve su texto y los archivos que cambió.
+  - Sin `wait`: los clientes hacen varias llamadas a la vez y las largas mandan progreso.
   - `notifications/cancelled` cancela el turno encargado.
 - **Reglas del encargo:**
   - Una instancia por perfil y sesión.

@@ -1,7 +1,7 @@
 # Progreso
 
 ## Fase actual: orquestador ACP en Rust (rama `rust-acp`)
-**R0–R8 del plan (`docs/PLAN-RUST.md`) terminadas; R9 (agentes que se hablan) y R10 (modo auto) en curso.** R0–R7 se cerraron con `scripts/check.sh` en verde y sin huérfanos (`scripts/orphans.sh` sobre el grupo de un opencode real tras editar y revertir: "sin procesos"). Pruebas: 103 de librería, 4 del guardián, 29 del supervisor, 9 de la cara sur con un agente de eco y 21 de extremo a extremo con `wari acp`.
+**R0–R10 del plan (`docs/PLAN-RUST.md`) terminadas.** Pendiente del autor: probar R8–R10 en Zed. R0–R7 se cerraron con `scripts/check.sh` en verde y sin huérfanos (`scripts/orphans.sh` sobre el grupo de un opencode real tras editar y revertir: "sin procesos"). Pruebas: 103 de librería, 4 del guardián, 29 del supervisor, 9 de la cara sur con un agente de eco y 21 de extremo a extremo con `wari acp`.
 
 La rama está en GitHub y la CI pasa en Linux, macOS y Windows (2026-12-10). Pendiente del autor: probarlo en Zed (ya registrado).
 
@@ -41,6 +41,15 @@ La rama está en GitHub y la CI pasa en Linux, macOS y Windows (2026-12-10). Pen
 - `/claude /usage` o `@claude /usage` pasan el comando tal cual; `/usage` va al agente actual. Las menciones de archivo llegan como enlace.
 - Agentes del registro de Zed (claude-agent-acp) y servidores MCP de la sesión para cada hijo.
 - Probado con claude-agent-acp 0.116.0 real. Pruebas: 23 de extremo a extremo, 32 del supervisor.
+
+### R9 — Agentes que se hablan
+- Servidor MCP `wari` para cada hijo, con un puente `wari mcp` por stdio y un token por agente. Herramientas: `ask` (encarga un turno a otro agente y devuelve su texto y los archivos que cambió) y `agents`.
+- En el supervisor, `Handle::delegate`: quien espera cede su cupo y no gasta tiempo, el encargado puede editar sus archivos, y un ciclo o más de 3 niveles es un error.
+- Tarjetas «claude → opencode: …» en Zed; cancelar en Zed cancela también los encargos.
+- Probado con claude-agent-acp encargando a opencode. Pruebas: 9 del servidor MCP, 36 del supervisor y 26 de extremo a extremo.
+
+### R10 — Modo auto
+- Por omisión, los mensajes van al agente principal, que recibe instrucciones para repartir el trabajo (prompt de sistema o preámbulo).
 
 ### Revisiones
 - Siete rondas de agy (Gemini 4, en herdr) y `/code-review` (high) sobre la rama, cada hallazgo verificado antes de aplicarlo y con una prueba que falla sin el arreglo. `/security-review`: los arreglos los hizo agy (`39ad457`) y Claude los revisó después. Detalle en `docs/decisions.md`.
