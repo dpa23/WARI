@@ -242,17 +242,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(md) = std::fs::metadata(path) else {
         return false;
     };
-    if !md.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        md.permissions().mode() & 0o111 != 0
+        md.is_file() && md.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        md.is_file()
     }
 }
 
