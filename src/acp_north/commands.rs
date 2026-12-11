@@ -62,6 +62,7 @@ pub fn parse(input: &str, is_agent: impl Fn(&str) -> bool) -> Command {
             .next()
             .unwrap_or("")
             .trim_end_matches([':', ',']);
+        let name = name.split(':').next().unwrap_or(name);
         if name == "wari" || (!name.is_empty() && is_agent(name)) {
             return parse(&format!("/{r}"), is_agent);
         }
@@ -133,6 +134,16 @@ pub fn parse(input: &str, is_agent: impl Fn(&str) -> bool) -> Command {
     if let Some(rest) = s.strip_prefix('@').or_else(|| s.strip_prefix('/')) {
         let (name, text) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         let name = name.trim_end_matches([':', ',']);
+        // `/agente:comando args`: el comando de otro agente, con su `/`.
+        if let Some((a, cmd)) = name.split_once(':')
+            && !cmd.is_empty()
+            && is_agent(a)
+        {
+            return Command::Route {
+                agent: Some(a.to_string()),
+                text: format!("/{cmd} {}", text.trim()).trim_end().to_string(),
+            };
+        }
         if !name.is_empty() && is_agent(name) {
             return Command::Route {
                 agent: Some(name.to_string()),
@@ -191,6 +202,15 @@ mod tests {
         assert_eq!(parse("$wari status"), Command::Status);
         assert_eq!(parse("$claude /usage"), route(Some("claude"), "/usage"));
         assert_eq!(parse("$claude: hola"), route(Some("claude"), "hola"));
+        assert_eq!(
+            parse("/opencode:review src"),
+            route(Some("opencode"), "/review src")
+        );
+        assert_eq!(parse("$claude:usage"), route(Some("claude"), "/usage"));
+        assert_eq!(
+            parse("/engineering:debug x"),
+            route(None, "/engineering:debug x")
+        );
         assert_eq!(parse("$5 dólares"), route(None, "$5 dólares"));
         assert_eq!(parse("$codex hola"), route(None, "$codex hola"));
     }

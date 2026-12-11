@@ -10,9 +10,11 @@ use std::io::Write;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, ContentChunk, InitializeRequest, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
+    AvailableCommand, AvailableCommandInput, ContentBlock, ContentChunk, InitializeRequest,
+    NewSessionRequest, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigSelectOptions, SessionNotification, SessionUpdate, TextContent,
 };
 use agent_client_protocol::{ByteStreams, Client};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -59,6 +61,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = std::io::stdout().flush();
                     }
                     SessionUpdate::ToolCall(tc) => eprintln!("\n[herramienta] {}", tc.title),
+                    SessionUpdate::AvailableCommandsUpdate(u) => {
+                        print_commands(&u.available_commands);
+                    }
+                    SessionUpdate::ConfigOptionUpdate(u) => print_options(&u.config_options),
                     _ => {}
                 }
                 Ok(())
@@ -99,6 +105,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .send_request(NewSessionRequest::new(cwd.clone()))
                     .block_task()
                     .await?;
+                if let Some(opts) = &s.config_options {
+                    print_options(opts);
+                }
                 for p in &prompts {
                     eprintln!("\n> {p}");
                     let r = cx
@@ -116,4 +125,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await;
     Ok(())
+}
+
+fn print_commands(cmds: &[AvailableCommand]) {
+    for c in cmds {
+        match &c.input {
+            Some(AvailableCommandInput::Unstructured(u)) if !u.hint.is_empty() => {
+                eprintln!("COMANDOS: {} | {} | {}", c.name, c.description, u.hint);
+            }
+            _ => eprintln!("COMANDOS: {} | {}", c.name, c.description),
+        }
+    }
+}
+
+fn print_options(opts: &[SessionConfigOption]) {
+    for o in opts {
+        let cat = match &o.category {
+            Some(SessionConfigOptionCategory::Mode) => "mode",
+            Some(SessionConfigOptionCategory::Model) => "model",
+            Some(SessionConfigOptionCategory::ModelConfig) => "model_config",
+            Some(SessionConfigOptionCategory::Speed) => "speed",
+            Some(SessionConfigOptionCategory::ThoughtLevel) => "thought_level",
+            Some(SessionConfigOptionCategory::Other(s)) => s.as_str(),
+            Some(_) => "?",
+            None => "-",
+        };
+        let values = match &o.kind {
+            SessionConfigKind::Select(s) => {
+                let mut out = Vec::new();
+                let mut push = |v: &str| {
+                    if v == s.current_value.0.as_ref() {
+                        out.push(format!("{v}*"));
+                    } else {
+                        out.push(v.to_string());
+                    }
+                };
+                match &s.options {
+                    SessionConfigSelectOptions::Ungrouped(list) => {
+                        for i in list {
+                            push(&i.value.0);
+                        }
+                    }
+                    SessionConfigSelectOptions::Grouped(groups) => {
+                        for g in groups {
+                            for i in &g.options {
+                                push(&i.value.0);
+                            }
+                        }
+                    }
+                    _ => push(&s.current_value.0),
+                }
+                out.join(", ")
+            }
+            SessionConfigKind::Boolean(b) => b.current_value.to_string(),
+            _ => "?".to_string(),
+        };
+        eprintln!("OPCION: {} | {} | {cat} | {values}", o.id.0, o.name);
+    }
 }

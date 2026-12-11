@@ -200,7 +200,37 @@ impl North {
             .and_then(|id| self.hub.get(id))
             .map(|h| h.commands)
             .unwrap_or_default();
-        merge_commands(wari, agent)
+        // Los de los demás agentes ya lanzados en la sesión, como
+        // `agente:comando` (`/opencode:review`).
+        let current = self.current_of(key).and_then(|c| self.target(&c));
+        let others: Vec<(String, AgentId)> = {
+            let st = self.state.lock().expect("estado");
+            st.sessions
+                .get(key)
+                .map(|s| {
+                    let mut v: Vec<_> = s
+                        .agents
+                        .iter()
+                        .filter(|(p, _)| Some(*p) != current.as_ref())
+                        .map(|(p, id)| (p.clone(), *id))
+                        .collect();
+                    v.sort();
+                    v
+                })
+                .unwrap_or_default()
+        };
+        let mut out = merge_commands(wari, agent);
+        for (p, id) in others {
+            for c in self.hub.get(id).map(|h| h.commands).unwrap_or_default() {
+                let mut n = AvailableCommand::new(
+                    format!("{p}:{}", c.name),
+                    format!("[{p}] {}", c.description),
+                );
+                n.input = c.input;
+                out.push(n);
+            }
+        }
+        out
     }
 
     /// Envía a Zed opciones, comandos y modo de la sesión.
@@ -237,8 +267,14 @@ impl North {
             let st = self.state.lock().expect("estado");
             st.sessions.keys().cloned().collect()
         };
+        // Cualquier agente de la sesión cambia el menú `/`, no solo el actual.
+        let st = self.state.lock().expect("estado");
         keys.into_iter()
-            .filter(|k| self.current_instance(k) == Some(id))
+            .filter(|k| {
+                st.sessions
+                    .get(k)
+                    .is_some_and(|s| s.agents.values().any(|a| *a == id))
+            })
             .collect()
     }
 
