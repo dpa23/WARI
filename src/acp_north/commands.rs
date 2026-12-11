@@ -5,6 +5,8 @@
 //! - `/agente texto` o `@agente texto`, con un agente instalado: manda el
 //!   texto a ese agente (lo crea si no existe). `@claude /usage` le pasa
 //!   el comando tal cual.
+//! - `$` vale como `/` delante de `wari` o de un agente: `$wari status`,
+//!   `$claude /usage` (Zed rechaza los `/` que no conoce).
 //! - cualquier otro texto, comandos `/` incluidos, va al agente actual de la
 //!   sesión (el del selector «Agente»).
 
@@ -51,6 +53,19 @@ impl Command {
 /// enrutan con `/nombre` o `@nombre`.
 pub fn parse(input: &str, is_agent: impl Fn(&str) -> bool) -> Command {
     let s = input.trim();
+    // `$` hace de `/` para WARI y los agentes: Zed rechaza los `/` que no
+    // conoce y no intercepta `$`. Solo con un nombre conocido, para no
+    // tocar textos como «$5».
+    if let Some(r) = s.strip_prefix('$') {
+        let name = r
+            .split(char::is_whitespace)
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([':', ',']);
+        if name == "wari" || (!name.is_empty() && is_agent(name)) {
+            return parse(&format!("/{r}"), is_agent);
+        }
+    }
     if let Some(rest) = strip_word(s, "/wari") {
         let rest = rest.trim();
         if let Some(args) = strip_word(rest, "pipeline") {
@@ -169,6 +184,15 @@ mod tests {
             agent: a.map(String::from),
             text: t.into(),
         }
+    }
+
+    #[test]
+    fn dolar_vale_como_barra() {
+        assert_eq!(parse("$wari status"), Command::Status);
+        assert_eq!(parse("$claude /usage"), route(Some("claude"), "/usage"));
+        assert_eq!(parse("$claude: hola"), route(Some("claude"), "hola"));
+        assert_eq!(parse("$5 dólares"), route(None, "$5 dólares"));
+        assert_eq!(parse("$codex hola"), route(None, "$codex hola"));
     }
 
     #[test]

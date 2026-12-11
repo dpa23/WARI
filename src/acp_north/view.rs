@@ -263,6 +263,10 @@ impl North {
     /// Enseña en Zed el harness del agente actual: lo lanza si no existe.
     pub(super) async fn show(&self, key: &str) {
         self.push_view(key);
+        // Zed registra la sesión al procesar la respuesta de `session/new` y
+        // descarta lo que llega antes: se repite para que vea los comandos.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        self.push_view(key);
         let Some(profile) = self.current_of(key).and_then(|c| self.target(&c)) else {
             return;
         };
