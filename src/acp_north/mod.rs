@@ -5,6 +5,7 @@
 pub mod commands;
 pub mod echo;
 mod pipeline_run;
+mod skills;
 mod talk;
 mod view;
 
@@ -127,6 +128,8 @@ pub struct North {
     conn: Arc<OnceLock<ConnectionTo<Client>>>,
     /// Servidor MCP que reciben los hijos (`ask`, `agents`).
     mcp: Arc<OnceLock<Arc<Server<Talk>>>>,
+    /// Skills encontradas al arrancar (`/skill:<nombre>`).
+    skills: Arc<Vec<skills::Skill>>,
 }
 
 impl North {
@@ -148,6 +151,7 @@ impl North {
             }
         };
         let project = root.clone();
+        let root_for_skills = root.clone();
         let registry = Arc::new(config.registry());
         let installed = Arc::new(
             registry
@@ -254,6 +258,10 @@ impl North {
             state,
             conn,
             mcp,
+            skills: Arc::new(skills::scan(&skills::dirs(
+                std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+                &root_for_skills,
+            ))),
         };
         match Server::bind(Arc::new(Talk(north.clone()))) {
             Ok(server) => {
@@ -662,6 +670,14 @@ impl North {
             send_text(cx, sid, format!("¿Qué le digo a @{profile}?"));
             return StopReason::EndTurn;
         }
+        let text = match skills::expand(&text, &self.skills) {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                send_text(cx, sid, e);
+                return StopReason::EndTurn;
+            }
+            None => text,
+        };
         if self.cancelled(key) {
             // Cancelado antes de lanzar nada.
             return StopReason::Cancelled;

@@ -220,6 +220,19 @@ impl North {
                 .unwrap_or_default()
         };
         let mut out = merge_commands(wari, agent);
+        // Skills que el agente actual no trae: se inyectan en su turno.
+        for sk in self.skills.iter() {
+            if out.iter().any(|c| c.name == sk.name) {
+                continue;
+            }
+            out.push(
+                AvailableCommand::new(format!("skill:{}", sk.name), sk.description.clone()).input(
+                    AvailableCommandInput::Unstructured(UnstructuredCommandInput::new(
+                        "tarea para esta skill",
+                    )),
+                ),
+            );
+        }
         for (p, id) in others {
             for c in self.hub.get(id).map(|h| h.commands).unwrap_or_default() {
                 let mut n = AvailableCommand::new(
