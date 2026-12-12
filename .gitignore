@@ -12,14 +12,18 @@ go.work.sum
 
 # Estado de WARI en ejecución (dogfooding sobre este repo)
 .wari/checkpoints/
-.wari/sessions/
-.wari/logs/
-.wari/cache/
+.wari/worktrees/
+.wari/git-index*
 
 # Agentes: solo lo local; se versionan .claude/settings.json, .claude/skills/, AGENTS.md y CLAUDE.md
-.claude/settings.local.json
-CLAUDE.local.md
+.claude/*
+!.claude/settings.json
+!.claude/skills/
+.agents/*
+!.agents/skills/
+.opencode/
 .agy/
+CLAUDE.local.md
 
 # Artefactos de proyectos de prueba (tier 1 y 3)
 testdata/**/target/
@@ -33,6 +37,11 @@ testdata/**/.gradle/
 .env.*
 *.pem
 *.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.log
 
 # Editores y SO
 .idea/
