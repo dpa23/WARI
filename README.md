@@ -175,4 +175,4 @@ Documentos: `docs/PLAN-RUST.md` (plan), `docs/decisions.md` (decisiones), `docs/
 
 ## Licencia
 
-AGPL-3.0. Ver `LICENSE`.
+Apache-2.0. Ver `LICENSE`.
